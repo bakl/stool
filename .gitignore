@@ -1,0 +1,4 @@
+# local build artifact (go build in the repo root)
+/stool
+
+.DS_Store
