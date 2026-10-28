@@ -1,7 +1,9 @@
 package store
 
 import (
+	"github.com/bakl/stool/internal/atomicfile"
 	"github.com/bakl/stool/internal/cfgdir"
+	"github.com/bakl/stool/internal/lockfile"
 
 	"encoding/json"
 	"fmt"
@@ -200,7 +202,23 @@ func (s *Store) Save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return atomicfile.WriteFile(path, data, 0o644, 0o755)
+}
+
+// LockTimeout is how long a stool process waits for the data lock.
+const LockTimeout = 5 * time.Second
+
+// Lock takes stool's data lock. Hold it around every Load → modify → Save
+// cycle, so concurrent stool processes (the TUI, the CLI driven by a GUI)
+// never overwrite each other's changes. Returns lockfile.ErrLocked when
+// another process kept it for the whole timeout.
+func Lock(timeout time.Duration) (func(), error) {
+	return lockfile.Acquire("data", timeout)
+}
+
+// Path is the location of data.json.
+func Path() (string, error) {
+	return dataPath()
 }
 
 func (s *Store) FindProject(name string) *Project {

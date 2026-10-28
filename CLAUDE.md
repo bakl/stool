@@ -54,7 +54,12 @@ data.json/project.json — только `omitempty`; старые версии �
 - `internal/tools` — тул-скрипты (~/.config/stool/tools), плейсхолдеры, встроенные тулы через embed
 - `internal/runner` — исполнение тулов (один PTY / tmux-панели)
 - `internal/gitsync` — синк конфига через системный git (никаких своих токенов/конфигов)
-- `internal/ui` — все экраны; один Model, value-receiver Update
+- `internal/core` — операции над доменами/хостами, общие для TUI и CLI (инварианты ниже живут здесь)
+- `internal/cli` — неинтерактивные команды (`stool <cmd> [--json]`); JSON-контракт — `docs/cli.md`
+  (менять только совместимо, иначе бамп `cli.Schema`)
+- `internal/lockfile`, `internal/atomicfile` — межпроцессные flock-и (`<dir>/.locks/`) и атомарная запись
+- `internal/ui` — все экраны; один Model, value-receiver Update. Все сохранения — через `m.save()`
+  (мёрж с изменениями других процессов stool, см. `diskwatch.go`), не `m.store.Save()`
 
 Ключевой инвариант паролей: флаги `SSHPasswordAuth`/`SSHPasswordSaved` принадлежат **машине**
 (VaultKey), не домену. При смене цели домена — `resyncDomainAuthState(d, oldKey)`;

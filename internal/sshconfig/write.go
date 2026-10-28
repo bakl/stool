@@ -1,91 +1,328 @@
 package sshconfig
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/bakl/stool/internal/atomicfile"
+	"github.com/bakl/stool/internal/lockfile"
 )
 
-// UpsertHost creates or updates a Host block in ~/.ssh/config. If the alias
-// already exists anywhere in the file — whether inside stool's managed
-// section or a hand-written block elsewhere — it's rewritten in place at
-// its current position. Only a genuinely new alias gets appended to the
-// managed section (creating it if it doesn't exist yet).
-//
-// Known limitation: renaming a host's alias via the edit form doesn't clean
-// up the old block under the previous name — the UI never plumbs the prior
-// alias through to here, so this only ever matches by the (possibly new)
-// alias in h.
-func UpsertHost(h HostEntry) error {
-	if err := validatePort(h.Port); err != nil {
-		return err
-	}
-	path, err := Path()
-	if err != nil {
-		return err
-	}
-	if err := backupOnce(path); err != nil {
-		return err
-	}
+// Op is one edit of the config, applied to its lines. Ops compose: a
+// rename is OpDelete(old) followed by OpUpsert(new), written in one go.
+type Op func(lines []string) ([]string, error)
 
-	lines, err := readLines(path)
-	if err != nil {
-		return err
-	}
+// ErrHostExists / ErrHostNotFound are returned by OpRename.
+var (
+	ErrHostExists   = errors.New("ssh host already exists")
+	ErrHostNotFound = errors.New("ssh host not found")
+)
 
-	block := renderHostBlock(h)
-
-	if blockStart, blockEnd := findHostBlockInLines(lines, h.Alias); blockStart != -1 {
-		// Existing block (managed or external) — rewrite in place.
-		newLines := append([]string{}, lines[:blockStart]...)
-		newLines = append(newLines, block...)
-		newLines = append(newLines, lines[blockEnd:]...)
-		return writeLines(path, newLines)
-	}
-
-	// Brand-new alias: goes into the managed section, as before.
-	startIdx, endIdx := findManagedSection(lines)
-	if startIdx == -1 {
-		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
-			lines = append(lines, "")
+// OpUpsert creates or updates a Host block. If the alias already exists
+// anywhere in the file — whether inside stool's managed section or a
+// hand-written block elsewhere — it's edited in place: only the lines of
+// fields that actually changed are rewritten, so directives stool doesn't
+// model (ProxyJump, ForwardAgent…), comments and the surrounding layout
+// survive. Only a genuinely new alias gets appended to the managed section
+// (creating it if it doesn't exist yet).
+func OpUpsert(h HostEntry) Op {
+	return func(lines []string) ([]string, error) {
+		if err := validatePort(h.Port); err != nil {
+			return nil, err
 		}
-		lines = append(lines, managedStart)
-		lines = append(lines, block...)
-		lines = append(lines, managedEnd)
-	} else {
-		inner := lines[startIdx+1 : endIdx]
-		inner = append(inner, block...)
-		newLines := append([]string{}, lines[:startIdx+1]...)
-		newLines = append(newLines, inner...)
-		newLines = append(newLines, lines[endIdx:]...)
-		lines = newLines
-	}
 
-	return writeLines(path, lines)
+		if blockStart, blockEnd := findHostBlockInLines(lines, h.Alias); blockStart != -1 {
+			bodyEnd := blockBodyEnd(lines, blockStart, blockEnd)
+			newLines := append([]string{}, lines[:blockStart]...)
+			newLines = append(newLines, mergeHostBlock(lines[blockStart:bodyEnd], h)...)
+			return append(newLines, lines[bodyEnd:]...), nil
+		}
+
+		// Brand-new alias: goes into the managed section.
+		block := renderHostBlock(h)
+		startIdx, endIdx := findManagedSection(lines)
+		if startIdx == -1 {
+			newLines := append([]string{}, lines...)
+			if len(newLines) > 0 && strings.TrimSpace(newLines[len(newLines)-1]) != "" {
+				newLines = append(newLines, "")
+			}
+			newLines = append(newLines, managedStart)
+			newLines = append(newLines, block...)
+			return append(newLines, managedEnd), nil
+		}
+		newLines := append([]string{}, lines[:endIdx]...)
+		newLines = append(newLines, block...)
+		return append(newLines, lines[endIdx:]...), nil
+	}
 }
 
-// DeleteHost removes a Host block by alias, wherever it lives in the file
-// (managed section or hand-written). No-op if the alias isn't found.
-func DeleteHost(alias string) error {
-	path, err := Path()
-	if err != nil {
-		return err
+// OpDelete removes a Host block by alias, wherever it lives in the file
+// (managed section or hand-written). What trails the block — the blank
+// separator, a heading comment of the next block — is kept (minus a now
+// doubled blank line). No-op if the alias isn't found.
+func OpDelete(alias string) Op {
+	return func(lines []string) ([]string, error) {
+		blockStart, blockEnd := findHostBlockInLines(lines, alias)
+		if blockStart == -1 {
+			return lines, nil
+		}
+		bodyEnd := blockBodyEnd(lines, blockStart, blockEnd)
+		trailer := lines[bodyEnd:blockEnd]
+		if blockStart == 0 || isBlank(lines[blockStart-1]) {
+			for len(trailer) > 0 && isBlank(trailer[0]) {
+				trailer = trailer[1:]
+			}
+		}
+		newLines := append([]string{}, lines[:blockStart]...)
+		newLines = append(newLines, trailer...)
+		return append(newLines, lines[blockEnd:]...), nil
 	}
-	if err := backupOnce(path); err != nil {
-		return err
+}
+
+// OpRename renames a Host block in place (it keeps its position, section
+// and contents). Fails if oldAlias is missing or newAlias is taken.
+func OpRename(oldAlias, newAlias string) Op {
+	return func(lines []string) ([]string, error) {
+		if oldAlias == newAlias {
+			return lines, nil
+		}
+		if s, _ := findHostBlockInLines(lines, newAlias); s != -1 {
+			return nil, fmt.Errorf("%w: %s", ErrHostExists, newAlias)
+		}
+		start, _ := findHostBlockInLines(lines, oldAlias)
+		if start == -1 {
+			return nil, fmt.Errorf("%w: %s", ErrHostNotFound, oldAlias)
+		}
+		newLines := append([]string{}, lines...)
+		newLines[start] = "Host " + newAlias
+		return newLines, nil
+	}
+}
+
+// blockBodyEnd returns the end (exclusive) of a block's own lines within
+// [start, end): trailing blank lines and unindented foreign comments belong
+// to what follows (a separator, the next block's heading).
+func blockBodyEnd(lines []string, start, end int) int {
+	for end > start+1 {
+		l := lines[end-1]
+		t := strings.TrimSpace(l)
+		if t == "" {
+			end--
+			continue
+		}
+		if strings.HasPrefix(t, "#") && !isStoolComment(t) && l == strings.TrimLeft(l, " \t") {
+			end--
+			continue
+		}
+		break
+	}
+	return end
+}
+
+func isBlank(l string) bool { return strings.TrimSpace(l) == "" }
+
+func isStoolComment(t string) bool {
+	return strings.HasPrefix(t, commentPfx) || strings.HasPrefix(t, canonicalPfx)
+}
+
+// modelled maps the directives stool edits to their canonical spelling.
+var modelled = []struct{ key, name string }{
+	{"hostname", "HostName"},
+	{"user", "User"},
+	{"port", "Port"},
+	{"identityfile", "IdentityFile"},
+}
+
+// mergeHostBlock rewrites an existing block (its Host line through its last
+// own line) to carry h, touching only the fields whose value changed: a
+// changed field replaces its first line and drops the others, a cleared one
+// is removed, a new one is added after the last directive (stool comments
+// right under the Host line). Everything else stays byte-for-byte.
+func mergeHostBlock(body []string, h HostEntry) []string {
+	parsed := parseHosts(body)
+	var orig HostEntry
+	if len(parsed) > 0 {
+		orig = parsed[0]
+	}
+	want := map[string]string{"hostname": h.HostName, "user": h.User, "port": h.Port, "identityfile": h.IdentityFile}
+	have := map[string]string{"hostname": orig.HostName, "user": orig.User, "port": orig.Port, "identityfile": orig.IdentityFile}
+	indent := blockIndent(body)
+
+	out := []string{body[0]}
+	if orig.Alias != h.Alias {
+		out[0] = "Host " + h.Alias
+	}
+	seen := map[string]bool{}
+	lastDirective := 0 // index in out after which new directives go
+	stoolLine := func(prefix, wantV, haveV, l string) {
+		if wantV == haveV {
+			out = append(out, l)
+		} else if !seen[prefix] && wantV != "" {
+			out = append(out, indent+prefix+" "+wantV)
+		}
+		seen[prefix] = true
+	}
+	for _, l := range body[1:] {
+		t := strings.TrimSpace(l)
+		switch {
+		case strings.HasPrefix(t, canonicalPfx):
+			stoolLine(canonicalPfx, h.Canonical, orig.Canonical, l)
+			continue
+		case strings.HasPrefix(t, commentPfx):
+			stoolLine(commentPfx, h.Comment, orig.Comment, l)
+			continue
+		case t == "" || strings.HasPrefix(t, "#"):
+			out = append(out, l)
+			continue
+		}
+		key := strings.ToLower(strings.Fields(t)[0])
+		if wv, ok := want[key]; ok && wv != have[key] {
+			if !seen[key] && wv != "" {
+				out = append(out, indent+directiveName(key)+" "+wv)
+				lastDirective = len(out)
+			}
+			seen[key] = true
+			continue
+		}
+		out = append(out, l)
+		lastDirective = len(out)
 	}
 
-	lines, err := readLines(path)
+	// Stool comments that weren't there yet go right under the Host line.
+	var head []string
+	if h.Canonical != orig.Canonical && !seen[canonicalPfx] && h.Canonical != "" {
+		head = append(head, indent+canonicalPfx+" "+h.Canonical)
+	}
+	if h.Comment != orig.Comment && !seen[commentPfx] && h.Comment != "" {
+		head = append(head, indent+commentPfx+" "+h.Comment)
+	}
+	if len(head) > 0 {
+		out = append(out[:1], append(head, out[1:]...)...)
+		if lastDirective > 0 {
+			lastDirective += len(head)
+		}
+	}
+	if lastDirective == 0 {
+		lastDirective = 1 + len(head)
+	}
+
+	var add []string
+	for _, m := range modelled {
+		if want[m.key] != have[m.key] && !seen[m.key] && want[m.key] != "" {
+			add = append(add, indent+m.name+" "+want[m.key])
+		}
+	}
+	if len(add) > 0 {
+		tail := append([]string{}, out[lastDirective:]...)
+		out = append(append(out[:lastDirective], add...), tail...)
+	}
+	return out
+}
+
+func directiveName(key string) string {
+	for _, m := range modelled {
+		if m.key == key {
+			return m.name
+		}
+	}
+	return key
+}
+
+// blockIndent is the indentation used by a block's existing directives
+// (four spaces when it has none).
+func blockIndent(body []string) string {
+	for _, l := range body[1:] {
+		if t := strings.TrimLeft(l, " \t"); t != "" && t != l {
+			return l[:len(l)-len(t)]
+		}
+	}
+	return "    "
+}
+
+// UpsertHost applies OpUpsert to ~/.ssh/config.
+//
+// Known limitation: it only ever matches by the (possibly new) alias in h —
+// a rename must delete the old block itself (Apply(OpDelete(old),
+// OpUpsert(h)) does both in one write).
+func UpsertHost(h HostEntry) error {
+	_, err := Apply(OpUpsert(h))
+	return err
+}
+
+// DeleteHost applies OpDelete to ~/.ssh/config.
+func DeleteHost(alias string) error {
+	_, err := Apply(OpDelete(alias))
+	return err
+}
+
+// lockTimeout bounds the wait for another stool process editing the config.
+const lockTimeout = 5 * time.Second
+
+// Apply runs ops over ~/.ssh/config under the cross-process lock and writes
+// the result atomically, returning the unified diff of the change ("" when
+// nothing changed — the file is then left untouched).
+func Apply(ops ...Op) (string, error) {
+	path, err := Path()
 	if err != nil {
-		return err
+		return "", err
 	}
-	blockStart, blockEnd := findHostBlockInLines(lines, alias)
-	if blockStart == -1 {
-		return nil
+	release, err := lockfile.Acquire("sshconfig", lockTimeout)
+	if err != nil {
+		return "", err
 	}
-	newLines := append(lines[:blockStart:blockStart], lines[blockEnd:]...)
-	return writeLines(path, newLines)
+	defer release()
+
+	lines, newLines, err := runOps(path, ops)
+	if err != nil {
+		return "", err
+	}
+	diff := unifiedDiff(lines, newLines, displayPath(path))
+	if diff == "" {
+		return "", nil
+	}
+	if err := backupOnce(path); err != nil {
+		return "", err
+	}
+	return diff, writeLines(path, newLines)
+}
+
+// Preview is Apply without writing: the diff the ops would produce.
+func Preview(ops ...Op) (string, error) {
+	path, err := Path()
+	if err != nil {
+		return "", err
+	}
+	lines, newLines, err := runOps(path, ops)
+	if err != nil {
+		return "", err
+	}
+	return unifiedDiff(lines, newLines, displayPath(path)), nil
+}
+
+func runOps(path string, ops []Op) (before, after []string, err error) {
+	before, err = readLines(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	after = before
+	for _, op := range ops {
+		if after, err = op(after); err != nil {
+			return nil, nil, err
+		}
+	}
+	return before, after, nil
+}
+
+// displayPath shortens the home directory to "~" for diffs shown to users.
+func displayPath(path string) string {
+	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(path, home+string(filepath.Separator)) {
+		return "~" + path[len(home):]
+	}
+	return path
 }
 
 func renderHostBlock(h HostEntry) []string {
@@ -184,16 +421,13 @@ func readLines(path string) ([]string, error) {
 }
 
 func writeLines(path string, lines []string) error {
-	// A fresh machine may have no ~/.ssh at all yet — create it (0700, as
-	// ssh requires) instead of failing on the very first host.
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	content := strings.Join(lines, "\n")
 	if content != "" {
 		content += "\n"
 	}
-	return os.WriteFile(path, []byte(content), 0o600)
+	// A fresh machine may have no ~/.ssh at all yet — atomicfile creates it
+	// (0700, as ssh requires) instead of failing on the very first host.
+	return atomicfile.WriteFile(path, []byte(content), 0o600, 0o700)
 }
 
 // backupOnce copies the current config to config.stool.bak the first time

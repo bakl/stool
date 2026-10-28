@@ -9,7 +9,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/bakl/stool/internal/gitsync"
+	"github.com/bakl/stool/internal/core"
 	"github.com/bakl/stool/internal/sshconfig"
 	"github.com/bakl/stool/internal/store"
 )
@@ -431,24 +431,11 @@ func (m Model) updateSSHHostForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// repointSSHAlias updates every domain (across all projects) that linked to
-// oldAlias — via auto-match (SSHHostName) or manual override (SSHOverride) —
-// to newAlias, so a host rename doesn't silently orphan those links.
+// repointSSHAlias moves every link from oldAlias to newAlias and saves
+// (see core.RepointSSHAlias).
 func (m *Model) repointSSHAlias(oldAlias, newAlias string) {
-	for pi := range m.store.Projects {
-		for di := range m.store.Projects[pi].Domains {
-			d := &m.store.Projects[pi].Domains[di]
-			if d.SSHHostName == oldAlias {
-				d.SSHHostName = newAlias
-				d.Touch()
-			}
-			if d.SSHOverride == oldAlias {
-				d.SSHOverride = newAlias
-				d.Touch()
-			}
-		}
-	}
-	m.store.Save()
+	core.RepointSSHAlias(m.store, oldAlias, newAlias)
+	m.save()
 }
 
 func (m Model) saveSSHHostForm() (tea.Model, tea.Cmd) {
@@ -474,45 +461,21 @@ func (m Model) saveSSHHostForm() (tea.Model, tea.Cmd) {
 		Comment:      strings.TrimSpace(m.formFields[fieldComment].Value()),
 		Canonical:    m.formCanonical, // survives edit round-trips
 	}
-	// Renaming an existing host: remove the old block (UpsertHost only
-	// matches the new alias, so without this the old one would linger as a
-	// duplicate) and repoint any domains that referenced the old alias.
-	if m.formEditing != "" && m.formEditing != alias {
-		sshconfig.DeleteHost(m.formEditing)
-		m.repointSSHAlias(m.formEditing, alias)
+	// Renames in place and repoints linked domains, records the edit into
+	// synced projects, and links the current project's unlinked domains
+	// whose IP/name equals the HostName (core.SaveHost).
+	var autoLink []*store.Project
+	if m.curProject != nil {
+		autoLink = []*store.Project{m.curProject}
 	}
-
-	if err := sshconfig.UpsertHost(entry); err != nil {
+	if _, err := core.SaveHost(m.store, entry, m.formEditing, autoLink, false); err != nil {
 		m.formErr = err.Error()
 		return m, nil
 	}
 	m.formErr = ""
-	// Refresh the parsed host list right away: the resyncs below resolve the
-	// new alias to its address via m.sshHosts (equivalentVaultKeys), so they
-	// must see the host that was just written.
 	m.loadSSHHosts()
-
-	// A deliberate edit through stool's form is authoritative for synced
-	// projects — record it into their host definitions (Collect won't pick
-	// up external-block edits by itself, by design).
-	if gitsync.RecordHostEdit(m.store, entry) {
-		m.store.Save()
-	}
-
-	// If this host's HostName matches a domain's IP, offer the link automatically.
+	m.save()
 	if m.curProject != nil {
-		for i := range m.curProject.Domains {
-			d := &m.curProject.Domains[i]
-			if d.IP == hostName || d.Host == hostName {
-				if d.SSHHostName == "" {
-					oldKey := d.VaultKey()
-					d.SSHHostName = alias
-					d.Touch()
-					m.resyncDomainAuthState(d, oldKey)
-				}
-			}
-		}
-		m.store.Save()
 		m.rebuildRows()
 	}
 
@@ -521,7 +484,7 @@ func (m Model) saveSSHHostForm() (tea.Model, tea.Cmd) {
 		m.formForDomain.SSHHostName = alias
 		m.formForDomain.Touch()
 		m.resyncDomainAuthState(m.formForDomain, oldKey)
-		m.store.Save()
+		m.save()
 		m.rebuildRows()
 		m.formForDomain = nil
 		m.screen = screenDomains

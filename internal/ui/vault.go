@@ -9,10 +9,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/bakl/stool/internal/backup"
+	"github.com/bakl/stool/internal/core"
 	"github.com/bakl/stool/internal/gitsync"
 	"github.com/bakl/stool/internal/secrets"
 	"github.com/bakl/stool/internal/sshauto"
-	"github.com/bakl/stool/internal/sshconfig"
 	"github.com/bakl/stool/internal/sshlaunch"
 	"github.com/bakl/stool/internal/store"
 	"github.com/bakl/stool/internal/tools"
@@ -152,7 +152,7 @@ func (m Model) runVaultAction(action string) (tea.Model, tea.Cmd) {
 			_ = m.vault.Delete(k)
 			m.markPasswordSaved(k, false)
 		}
-		m.store.Save()
+		m.save()
 		m.rebuildCardItems()
 		m.screen = m.prevScreen
 		return m, nil
@@ -252,7 +252,7 @@ func (m Model) updateSavePassword(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.markPasswordSaved(m.secretDomain.VaultKey(), true)
-		m.store.Save()
+		m.save()
 		m.rebuildCardItems()
 		d := m.secretDomain
 		m.screen = m.prevScreen
@@ -334,7 +334,7 @@ func (m Model) openSSHSession(d *store.Domain) (tea.Model, tea.Cmd) {
 				// Flag was stale (e.g. password saved via another domain
 				// sharing this host/IP) — bring it in line now that we know.
 				m.markPasswordSaved(d.VaultKey(), true)
-				m.store.Save()
+				m.save()
 			}
 			autoCmd := &sshauto.Cmd{Args: sshlaunch.Args(host, user, d.IP), Password: pw}
 			return m, tea.Exec(autoCmd, func(err error) tea.Msg {
@@ -364,20 +364,10 @@ func (m *Model) markPasswordSaved(key string, saved bool) {
 	}
 }
 
-// equivalentVaultKeys returns every vault key that identifies the same
-// physical machine as d's current target: the VaultKey itself, plus — when
-// the target is an ssh alias — the "ip:<addr>" key of the address that alias
-// points at in ~/.ssh/config. A password saved while a host was a raw IP and
-// one saved after an alias was created for that same IP belong to the same
-// machine.
+// equivalentVaultKeys lists every vault key identifying d's machine (see
+// core.EquivalentVaultKeys).
 func (m *Model) equivalentVaultKeys(d *store.Domain) []string {
-	keys := []string{d.VaultKey()}
-	if alias := d.EffectiveSSHHost(); alias != "" {
-		if h, ok := m.hostByAlias(alias); ok && h.HostName != "" {
-			keys = append(keys, "ip:"+h.HostName)
-		}
-	}
-	return keys
+	return core.EquivalentVaultKeys(m.sshHosts, d)
 }
 
 // vaultPassword looks up the saved password for d across its equivalent
@@ -392,46 +382,10 @@ func (m Model) vaultPassword(d *store.Domain) (string, bool) {
 	return "", false
 }
 
-// resyncDomainAuthState recomputes a domain's password-auth flags after its
-// effective ssh target (and thus VaultKey) changed — linked, unlinked, or
-// re-pointed. oldKey is the domain's VaultKey from BEFORE the change.
-//
-// The flags belong to the *machine*, not the domain: the domain adopts the
-// state of any sibling domain whose key identifies the same machine (see
-// equivalentVaultKeys), and keeps its own state when its old key still
-// identifies the new target (e.g. an ssh host was just created for the very
-// IP the password was saved under). Anything else clears — a password saved
-// for one machine must never show as "saved" for an unrelated one.
+// resyncDomainAuthState re-derives d's password flags after its target
+// changed (see core.ResyncDomainAuthState).
 func (m *Model) resyncDomainAuthState(d *store.Domain, oldKey string) {
-	keys := map[string]bool{}
-	for _, k := range m.equivalentVaultKeys(d) {
-		keys[k] = true
-	}
-
-	auth, saved := false, false
-	// Own state carries over only if the old target is the same machine.
-	if keys[oldKey] {
-		auth, saved = d.SSHPasswordAuth, d.SSHPasswordSaved
-	}
-	for pi := range m.store.Projects {
-		for di := range m.store.Projects[pi].Domains {
-			o := &m.store.Projects[pi].Domains[di]
-			if o == d || !keys[o.VaultKey()] {
-				continue
-			}
-			if o.SSHPasswordAuth {
-				auth = true
-			}
-			if o.SSHPasswordSaved {
-				saved = true
-			}
-		}
-	}
-	if d.SSHPasswordAuth != auth || d.SSHPasswordSaved != saved {
-		d.SSHPasswordAuth = auth
-		d.SSHPasswordSaved = saved
-		d.Touch()
-	}
+	core.ResyncDomainAuthState(m.store, m.sshHosts, d, oldKey)
 }
 
 // markPasswordAuth propagates the "force password auth" toggle to every
@@ -487,7 +441,7 @@ func (m Model) performConfirmedAction() (tea.Model, tea.Cmd) {
 	switch m.confirmAction {
 	case "deleteProject":
 		m.store.RemoveProject(m.confirmTarget)
-		m.store.Save()
+		m.save()
 		if m.projCursor > len(m.store.Projects) {
 			m.projCursor = len(m.store.Projects)
 		}
@@ -495,39 +449,16 @@ func (m Model) performConfirmedAction() (tea.Model, tea.Cmd) {
 	case "deleteDomain":
 		m.curProject.RemoveDomain(m.confirmTarget)
 		delete(m.selected, m.confirmTarget)
-		m.store.Save()
+		m.save()
 		m.rebuildRows()
 		if m.domCursor >= len(m.rows) {
 			m.domCursor = len(m.rows)
 		}
 		m.screen = screenDomains
 	case "deleteSSHHost":
-		sshconfig.DeleteHost(m.confirmTarget)
-		// Unhook every domain (in every project — the ssh config is global)
-		// that still routes through the deleted alias; otherwise their ssh
-		// sessions die with "Could not resolve hostname". Their password
-		// flags are re-derived for the target they fall back to (usually
-		// their raw IP).
-		for pi := range m.store.Projects {
-			for di := range m.store.Projects[pi].Domains {
-				d := &m.store.Projects[pi].Domains[di]
-				oldKey := d.VaultKey()
-				changed := false
-				if d.SSHHostName == m.confirmTarget {
-					d.SSHHostName = ""
-					changed = true
-				}
-				if d.SSHOverride == m.confirmTarget {
-					d.SSHOverride = ""
-					changed = true
-				}
-				if changed {
-					d.Touch()
-					m.resyncDomainAuthState(d, oldKey)
-				}
-			}
-		}
-		m.store.Save()
+		// Unhooks every domain that routed through the host (core.DeleteHost).
+		_, _ = core.DeleteHost(m.store, m.confirmTarget, false)
+		m.save()
 		m.loadSSHHosts()
 		m.rebuildRows()
 		if m.sshCursor > len(m.sshRows) {
@@ -562,7 +493,7 @@ func (m Model) performConfirmedAction() (tea.Model, tea.Cmd) {
 				remote := p.SyncRemote
 				*p = *adopted
 				p.SyncRemote = remote
-				m.store.Save()
+				m.save()
 				m.syncSnapshots[p.Name] = projectFingerprint(p)
 				m.applySyncedHosts(p, nil)
 				if m.curProject != nil && m.curProject.Name == m.gitScope {

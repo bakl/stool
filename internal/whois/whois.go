@@ -7,6 +7,7 @@
 package whois
 
 import (
+	"github.com/bakl/stool/internal/atomicfile"
 	"github.com/bakl/stool/internal/cfgdir"
 
 	"encoding/json"
@@ -89,10 +90,7 @@ func set(ip string, info Info) {
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return
-	}
-	_ = os.WriteFile(path, data, 0o644)
+	_ = atomicfile.WriteFile(path, data, 0o644, 0o755)
 }
 
 // Lookup returns the cached info for ip if present, otherwise performs a
@@ -100,7 +98,13 @@ func set(ip string, info Info) {
 // failed attempt (network hiccup, server down, blocked port) is *not*
 // cached, so it gets retried the next time this IP comes up rather than
 // being stuck showing nothing forever.
+//
+// Non-public addresses (loopback, private, link-local) are never queried:
+// registries know nothing about them.
 func Lookup(ip string) (Info, error) {
+	if parsed := net.ParseIP(ip); parsed != nil && !isPublic(parsed) {
+		return Info{}, nil
+	}
 	if info, ok := Get(ip); ok {
 		return info, nil
 	}
@@ -109,6 +113,10 @@ func Lookup(ip string) (Info, error) {
 		set(ip, info)
 	}
 	return info, err
+}
+
+func isPublic(ip net.IP) bool {
+	return ip.IsGlobalUnicast() && !ip.IsPrivate()
 }
 
 const dialTimeout = 6 * time.Second

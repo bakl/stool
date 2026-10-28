@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/bakl/stool/internal/core"
 	"github.com/bakl/stool/internal/probe"
 	"github.com/bakl/stool/internal/sshconfig"
 	"github.com/bakl/stool/internal/store"
@@ -87,26 +88,8 @@ func (m Model) onResolve(msg resolveMsg) (tea.Model, tea.Cmd) {
 		m.rebuildRows()
 		return m, nil
 	}
-	oldKey := d.VaultKey() // before the IP/link updates below
-	if d.IP != msg.res.IP {
-		d.IP = msg.res.IP
-		d.Touch()
-	}
-	// A manual override that now equals the auto-match is redundant — collapse
-	// it so the card doesn't keep showing "manual override" with a reset that
-	// appears to do nothing.
-	normalizeSSHLink(d)
-	if !d.Pinned() {
-		alias, _ := sshconfig.MatchByIPOrName(d.IP, d.Host)
-		if alias != d.SSHHostName {
-			d.SSHHostName = alias
-			d.Touch()
-			// The effective target (VaultKey) just changed — re-derive the
-			// password-auth flags so they reflect the new target.
-			m.resyncDomainAuthState(d, oldKey)
-		}
-	}
-	m.store.Save()
+	core.ApplyResolve(m.store, m.sshHosts, d, msg.res.IP)
+	m.save()
 	m.rebuildRows()
 	return m, tea.Batch(tlsCmd(d.Host), whoisCmdIfMissing(d.IP))
 }
@@ -121,14 +104,8 @@ func (m Model) onTLS(msg tlsMsg) (tea.Model, tea.Cmd) {
 	if d == nil {
 		return m, nil
 	}
-	valid := msg.res.Valid
-	d.TLSValid = &valid
-	if !msg.res.Expiry.IsZero() {
-		exp := msg.res.Expiry
-		d.TLSExpiry = &exp
-	}
-	d.LastChecked = time.Now()
-	m.store.Save()
+	core.ApplyTLS(d, msg.res)
+	m.save()
 	m.rebuildRows()
 	return m, nil
 }
@@ -143,12 +120,7 @@ func (m *Model) effectiveHost(d *store.Domain) string {
 // the list loaded for the current project (m.sshHosts is kept fresh by
 // rematchSSHHosts on project entry).
 func (m *Model) hostByAlias(alias string) (sshconfig.HostEntry, bool) {
-	for _, h := range m.sshHosts {
-		if h.Alias == alias {
-			return h, true
-		}
-	}
-	return sshconfig.HostEntry{}, false
+	return core.HostByAlias(m.sshHosts, alias)
 }
 
 // groupHostIP returns the real address of an ssh-host group: the host's
@@ -692,22 +664,14 @@ func (m Model) viewAddPrompt() string {
 	return b.String()
 }
 
-// normalizeHost canonicalizes user-typed domain names: DNS is
-// case-insensitive and a trailing dot is the same name, so "A.com." and
-// "a.com" must not become two entries.
-func normalizeHost(h string) string {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
-}
-
 func (m Model) addAsDomain() (tea.Model, tea.Cmd) {
-	host := normalizeHost(m.pendingHost)
+	host := core.NormalizeHost(m.pendingHost)
 	if host == "" {
 		m.screen = screenDomains
 		return m, nil
 	}
-	if m.curProject.FindDomain(host) == nil {
-		m.curProject.AddDomain(store.Domain{Host: host}).Touch()
-		m.store.Save()
+	if _, created := core.AddDomain(m.curProject, host); created {
+		m.save()
 	}
 	m.rebuildRows()
 	m.domCursor = len(m.rows) // stay on the input row to keep adding
@@ -744,7 +708,7 @@ func (m Model) updateAddUser(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.connectDomain.SSHUser = user
 				m.connectDomain.Touch()
 			}
-			m.store.Save()
+			m.save()
 			if m.connectUserOnly {
 				// "Change SSH user" — just persist and return, no reconnect.
 				m.connectUserOnly = false
@@ -767,7 +731,7 @@ func (m Model) updateAddUser(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.connectDomain.SSHUserAsked = true
 				m.connectDomain.Touch()
 			}
-			m.store.Save()
+			m.save()
 			d := m.connectDomain
 			m.screen = screenDomainCard
 			return m.connectWithVault(d)
@@ -776,7 +740,7 @@ func (m Model) updateAddUser(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.connectDomain.SSHUserAsked = true
 				m.connectDomain.Touch()
 			}
-			m.store.Save()
+			m.save()
 			d := m.connectDomain
 			m.screen = screenDomainCard
 			if m.connectSaveWanted {
@@ -880,11 +844,8 @@ func (m Model) updateDomainCard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.initSSHHostForm(sshconfig.HostEntry{Alias: m.cardDomain.Host, HostName: m.cardDomain.IP, User: "root", Port: "22"})
 			m.screen = screenSSHHostForm
 		case choice == "Reset SSH link":
-			oldKey := m.cardDomain.VaultKey()
-			m.cardDomain.SSHOverride = ""
-			m.cardDomain.Touch()
-			m.resyncDomainAuthState(m.cardDomain, oldKey)
-			m.store.Save()
+			core.ResetLink(m.store, m.sshHosts, m.cardDomain)
+			m.save()
 			m.rebuildRows()
 			m.screen = screenDomains
 		case choice == "Edit comment":
@@ -900,7 +861,7 @@ func (m Model) updateDomainCard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// leave the toggled domain itself unstamped for the sync merge.
 			newVal := !m.cardDomain.SSHPasswordAuth
 			m.markPasswordAuth(m.cardDomain.VaultKey(), newVal)
-			m.store.Save()
+			m.save()
 			m.rebuildCardItems()
 		case choice == "Change SSH user":
 			m.prevScreen = screenDomainCard
@@ -1061,19 +1022,9 @@ func (m Model) updateLinkSSHHost(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "enter":
 		if m.linkChoice < len(m.sshHosts) && m.formForDomain != nil {
-			oldKey := m.formForDomain.VaultKey()
-			// Picking a derived synced block links the domain to its
-			// CANONICAL name — a machine-local derived alias must never
-			// leak into the synced domain data.
-			picked := m.sshHosts[m.linkChoice]
-			target := picked.Alias
-			if picked.Canonical != "" {
-				target = picked.Canonical
-			}
-			m.formForDomain.SSHOverride = target
-			m.formForDomain.Touch()
-			m.resyncDomainAuthState(m.formForDomain, oldKey)
-			m.store.Save()
+			// Links under the CANONICAL name (core.LinkDomain).
+			_ = core.LinkDomain(m.store, m.sshHosts, m.formForDomain, m.sshHosts[m.linkChoice].Alias)
+			m.save()
 			m.rebuildRows()
 			m.rebuildCardItems()
 		}
@@ -1141,7 +1092,7 @@ func (m Model) updateEditComment(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.cardDomain.Comment = val
 			m.cardDomain.Touch()
-			m.store.Save()
+			m.save()
 			m.screen = screenDomainCard
 		}
 		return m, nil

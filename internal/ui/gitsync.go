@@ -1,7 +1,7 @@
 package ui
 
 import (
-	"encoding/json"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,8 +11,8 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/bakl/stool/internal/core"
 	"github.com/bakl/stool/internal/gitsync"
-	"github.com/bakl/stool/internal/sshconfig"
 	"github.com/bakl/stool/internal/store"
 )
 
@@ -101,87 +101,27 @@ func (m Model) onGlobalPullDone(msg globalPullDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.note != "" && m.screen == screenGitSync {
 		m.gitNote = "✗ " + msg.note
 	}
-	if disk, err := store.Load(); err == nil {
-		(&m).mergeStoreFromDisk(disk)
-	}
+	(&m).refreshFromDisk()
 	cmds := (&m).syncAllProjectsCmds()
 	return m, tea.Batch(cmds...)
 }
 
-// mergeStoreFromDisk folds a freshly pulled data.json into the in-memory
-// store without losing edits made while the pull was running. Each project
-// is three-way merged with the session baseline as the ancestor, so
-// deletions made on other machines propagate (a union would resurrect
-// them), and projects deleted remotely disappear unless they were edited
-// here meanwhile.
-func (m *Model) mergeStoreFromDisk(disk *store.Store) {
-	changed := false
+// mergeStoreFromDisk folds data.json as changed by someone else — the
+// background git pull, or another stool process such as the CLI — into the
+// live store, then writes the result back unless the file already says
+// exactly that. raw is the file content disk was parsed from.
+func (m *Model) mergeStoreFromDisk(disk *store.Store, raw []byte) {
+	changed := core.MergeStores(m.baselineProjects, m.store, disk)
 
-	// Projects present on disk: merge or append.
-	for i := range disk.Projects {
-		dp := &disk.Projects[i]
-		base := parseFingerprint(m.baselineProjects[dp.Name])
-		if mem := m.store.FindProject(dp.Name); mem != nil {
-			merged := gitsync.MergeProjects3(base, mem, dp)
-			if projectFingerprint(merged) != projectFingerprint(mem) {
-				*mem = *merged
-				changed = true
-			}
-		} else if base == nil {
-			// Unknown here and absent from the baseline → added remotely.
-			m.store.Projects = append(m.store.Projects, *dp)
-			changed = true
-		}
-		// else: it was here at startup and the user deleted it during the
-		// session — the local deletion wins and will push on quit.
+	// Memory has now incorporated this file version: it is the new common
+	// ancestor for whatever either side does next.
+	m.disk.hash = sha256.Sum256(raw)
+	setBaseline(m.baselineProjects, disk)
+	if storeFingerprint(m.store) != storeFingerprint(disk) {
+		m.save()
 	}
-
-	// Projects we have that the pulled data lacks: deleted remotely, unless
-	// they're local additions or were edited here since startup.
-	kept := m.store.Projects[:0]
-	for i := range m.store.Projects {
-		p := &m.store.Projects[i]
-		if disk.FindProject(p.Name) != nil {
-			kept = append(kept, *p)
-			continue
-		}
-		baseFP, hadAtStart := m.baselineProjects[p.Name]
-		if !hadAtStart || projectFingerprint(p) != baseFP {
-			kept = append(kept, *p) // local addition or locally edited — keep
-			continue
-		}
-		changed = true // unchanged since startup + gone from remote → drop
-	}
-	m.store.Projects = kept
-
-	// The merged state is the new common ancestor.
-	for i := range m.store.Projects {
-		p := &m.store.Projects[i]
-		m.baselineProjects[p.Name] = projectFingerprint(p)
-	}
-
 	if changed {
-		m.store.Save()
-	}
-	// The Projects slice may have been reallocated — every held pointer must
-	// be re-resolved by name.
-	if m.curProject != nil {
-		m.curProject = m.store.FindProject(m.curProject.Name)
-		if m.curProject == nil {
-			m.screen = screenProjects
-			m.projCursor = 0
-		} else if changed {
-			m.rebuildRows()
-		}
-	}
-	if m.cardDomain != nil && m.curProject != nil {
-		m.cardDomain = m.curProject.FindDomain(m.cardDomain.Host)
-		if m.cardDomain == nil && m.screen == screenDomainCard {
-			m.screen = screenDomains
-		}
-	}
-	if m.projCursor > len(m.store.Projects) {
-		m.projCursor = len(m.store.Projects)
+		m.reresolvePointers()
 	}
 }
 
@@ -200,26 +140,10 @@ func (m *Model) syncAllProjectsCmds() []tea.Cmd {
 	return cmds
 }
 
-// projectFingerprint is the serialized form used to detect "changed since
-// last sync". It is the FULL project JSON, so it doubles as the merge base
-// (see parseFingerprint).
-func projectFingerprint(p *store.Project) string {
-	b, _ := json.Marshal(p)
-	return string(b)
-}
+// projectFingerprint / parseFingerprint: see core.ProjectFingerprint.
+func projectFingerprint(p *store.Project) string { return core.ProjectFingerprint(p) }
 
-// parseFingerprint turns a stored fingerprint back into a project, for use
-// as the three-way merge base. Nil when there is no usable base.
-func parseFingerprint(fp string) *store.Project {
-	if fp == "" {
-		return nil
-	}
-	var p store.Project
-	if json.Unmarshal([]byte(fp), &p) != nil {
-		return nil
-	}
-	return &p
-}
+func parseFingerprint(fp string) *store.Project { return core.ParseFingerprint(fp) }
 
 // seedSyncSnapshots records the current state of every synced project as
 // the baseline, and stamps the heartbeat clock. Host definitions are
@@ -357,7 +281,7 @@ func (m Model) updateGitSync(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.gitNote = "setting remote…"
 			if p := m.gitScopeProject(); p != nil {
 				p.SyncRemote = url
-				m.store.Save()
+				m.save()
 				return m, gitSetProjectRemoteCmd(p)
 			}
 			return m, gitSetRemoteCmd(url)
@@ -497,7 +421,8 @@ func (m Model) onGitSyncDone(msg gitSyncDoneMsg) (tea.Model, tea.Cmd) {
 		if p := m.store.FindProject(msg.scope); p != nil {
 			oldHosts := append([]store.SyncedHost(nil), p.Hosts...)
 			*p = *gitsync.MergeProjects3(parseFingerprint(m.syncSnapshots[msg.scope]), p, msg.merged)
-			m.store.Save()
+			m.reresolvePointers() // the fold rebuilt the domain slice
+			m.save()
 			m.syncSnapshots[msg.scope] = projectFingerprint(msg.merged)
 			m.lastProjSync[msg.scope] = time.Now()
 
@@ -531,7 +456,7 @@ func (m Model) onGitImportDone(msg gitImportDoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.store.Projects = append(m.store.Projects, *p)
-	m.store.Save()
+	m.save()
 	added := m.store.FindProject(p.Name)
 	m.syncSnapshots[p.Name] = projectFingerprint(added)
 	// Record the import-time host-sync choice (machine-local), THEN
@@ -651,34 +576,10 @@ func (m Model) viewImportProject() string {
 	return b.String()
 }
 
-// localSSHAlias maps a domain's effective host name to the alias to
-// actually use on THIS machine. Domains store the repo-wide CANONICAL name;
-// when that name is taken locally by a hand-written block, the synced
-// definition lives in a derived block with a canonical marker — and for a
-// host the project SYNCS, the project's own definition wins. Otherwise the
-// name is used as-is (plain local aliases behave exactly as before).
+// localSSHAlias maps a stored (canonical) host name to this machine's block
+// for it within the current project (see core.LocalSSHAlias).
 func (m *Model) localSSHAlias(alias string) string {
-	if alias == "" {
-		return ""
-	}
-	syncedHere := m.curProject != nil && m.curProject.FindHost(alias) != nil
-	var direct, derived *sshconfig.HostEntry
-	for i := range m.sshHosts {
-		h := &m.sshHosts[i]
-		if h.Alias == alias {
-			direct = h
-		}
-		if h.Canonical == alias {
-			derived = h
-		}
-	}
-	// The derived block wins when the project syncs this host (its own
-	// definition, not the same-named hand-written one) or when nothing else
-	// answers to the name.
-	if derived != nil && (syncedHere || direct == nil) {
-		return derived.Alias
-	}
-	return alias
+	return core.LocalSSHAlias(m.curProject, m.sshHosts, alias)
 }
 
 // applySyncedHosts materializes a project's synced host definitions into

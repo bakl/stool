@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/bakl/stool/internal/backup"
+	"github.com/bakl/stool/internal/core"
 	"github.com/bakl/stool/internal/gitsync"
 	"github.com/bakl/stool/internal/runlog"
 	"github.com/bakl/stool/internal/secrets"
@@ -331,9 +332,13 @@ type Model struct {
 	// syncLastErr remembers the most recent sync failure per scope ("" =
 	// global) so the user can always see WHY, not just that something failed.
 	syncLastErr map[string]string
-	// baselineProjects is every project's state as of app start — the merge
-	// base for folding the background global pull into the live store.
+	// baselineProjects is every project's state as last agreed with
+	// data.json (startup, then every save/merge) — the merge base for
+	// folding outside changes (the background global pull, other stool
+	// processes) into the live store.
 	baselineProjects map[string]string
+	// disk tracks data.json as last written/read here (see diskwatch.go).
+	disk *diskState
 
 	// import project from a shared remote URL (two stages: URL, then the
 	// machine-local "sync ssh hosts too?" choice)
@@ -393,6 +398,7 @@ func NewModel(s *store.Store) Model {
 		lastProjSync:     map[string]time.Time{},
 		syncLastErr:      map[string]string{},
 		baselineProjects: map[string]string{},
+		disk:             &diskState{},
 		input:            ti,
 		vault:            secrets.New(),
 		prefs:            store.LoadPrefs(),
@@ -401,6 +407,7 @@ func NewModel(s *store.Store) Model {
 		p := &s.Projects[i]
 		m.baselineProjects[p.Name] = projectFingerprint(p)
 	}
+	(&m).adoptDisk()
 	// Treat the current state as the last-synced baseline; the initial
 	// background sync fired from Init reconciles it with the remotes.
 	(&m).seedSyncSnapshots()
@@ -411,7 +418,7 @@ func (m Model) Init() tea.Cmd {
 	// All syncing is backgrounded — the UI comes up instantly and the
 	// startup pull (global config, then every synced project) reports back
 	// through messages.
-	return tea.Batch(globalStartupPullCmd(), autoSyncTick())
+	return tea.Batch(globalStartupPullCmd(), autoSyncTick(), diskWatchTick())
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -423,7 +430,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
+		// Act on the latest data: fold in what other stool processes wrote.
+		(&m).refreshFromDisk()
 		return m.handleKey(msg)
+	case diskWatchTickMsg:
+		(&m).refreshFromDisk()
+		return m, diskWatchTick()
 	case resolveMsg, tlsMsg, whoisMsg, sshSessionDoneMsg,
 		gitSyncDoneMsg, gitRemoteDoneMsg, gitImportDoneMsg, autoSyncTickMsg, globalPullDoneMsg:
 		return m.handleAsync(msg)
@@ -604,7 +616,7 @@ func (m Model) updateProjects(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				p := m.store.FindProject(name)
 				if p == nil {
 					p = m.store.AddProject(name)
-					m.store.Save()
+					m.save()
 				}
 				m.curProject = p
 				m.input.SetValue("")
@@ -680,39 +692,16 @@ func (m *Model) enterProject(p *store.Project) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// rematchSSHHosts re-checks ~/.ssh/config for domains that have a resolved
-// IP but no matched ssh host cached yet — covers the case where the host
-// was added to ~/.ssh/config (via stool or by hand) *after* the domain was
-// last resolved, so the original match attempt found nothing. Without this,
-// connecting/running tools would keep falling back to the raw IP forever
-// even once a matching alias exists, since EffectiveSSHHost() only reads
-// the cached SSHHostName field.
-// normalizeSSHLink demotes a redundant manual override to an auto-match. A
-// manual SSHOverride exists to pin a domain to a host *different* from what
-// IP/name auto-matching would pick. Once the domain's IP changes to match the
-// pinned host's address, auto-matching would select that very host anyway, so
-// the override no longer does anything — yet the card would still say "manual
-// override" and offer a "Reset SSH link" that just re-auto-matches to the same
-// host (looking like it can't be unlinked). Collapsing it to an auto-match
-// keeps the EffectiveSSHHost (and VaultKey) identical while making the state
-// honest. Returns true if it changed anything.
+// normalizeSSHLink collapses a redundant manual override (see
+// core.NormalizeSSHLink).
 func normalizeSSHLink(d *store.Domain) bool {
-	if d.SSHOverride == "" {
-		return false
-	}
-	if alias, _ := sshconfig.MatchByIPOrName(d.IP, d.Host); alias == d.SSHOverride {
-		d.SSHHostName = alias
-		d.SSHOverride = ""
-		// Stamp it: an unstamped rewrite ties in the sync merge and
-		// ping-pongs between machines forever.
-		d.Touch()
-		return true
-	}
-	return false
+	return core.NormalizeSSHLink(d)
 }
 
+// rematchSSHHosts refreshes p's automatic ssh links against the current
+// ~/.ssh/config (see core.RematchSSHHosts).
 func (m *Model) rematchSSHHosts(p *store.Project) {
-	hosts, err := sshconfig.ListHosts()
+	hosts, changed, err := core.RematchSSHHosts(m.store, p)
 	if err != nil {
 		return
 	}
@@ -720,52 +709,8 @@ func (m *Model) rematchSSHHosts(p *store.Project) {
 	// headers and the domain card show host info by alias), not just the
 	// SSH Hosts screen.
 	m.sshHosts = hosts
-	aliasSet := map[string]bool{}
-	for _, h := range hosts {
-		aliasSet[h.Alias] = true
-		if h.Canonical != "" {
-			// A derived block answers to its canonical name too.
-			aliasSet[h.Canonical] = true
-		}
-	}
-	// Canonical names of SYNCED hosts are legitimate links even without a
-	// local block (host sync disabled here, or apply not run yet) — clearing
-	// them would unlink the domain and push that destruction to every
-	// machine.
-	for i := range p.Hosts {
-		aliasSet[p.Hosts[i].Alias] = true
-	}
-
-	changed := false
-	for i := range p.Domains {
-		d := &p.Domains[i]
-		// Collapse a now-redundant manual override (it points at the host
-		// auto-matching would pick anyway) so the card reads honestly.
-		if normalizeSSHLink(d) {
-			changed = true
-		}
-		// Drop a stale auto-match whose alias no longer exists in the config
-		// (manual SSHOverride is the user's explicit choice — leave it).
-		if d.SSHHostName != "" && !aliasSet[d.SSHHostName] {
-			oldKey := d.VaultKey()
-			d.SSHHostName = ""
-			d.Touch()
-			m.resyncDomainAuthState(d, oldKey)
-			changed = true
-		}
-		if d.EffectiveSSHHost() != "" || d.IP == "" {
-			continue
-		}
-		if alias, _ := sshconfig.MatchByIPOrName(d.IP, d.Host); alias != "" {
-			oldKey := d.VaultKey()
-			d.SSHHostName = alias
-			d.Touch()
-			m.resyncDomainAuthState(d, oldKey)
-			changed = true
-		}
-	}
 	if changed {
-		m.store.Save()
+		m.save()
 	}
 }
 

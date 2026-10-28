@@ -94,6 +94,26 @@ Conflicts inside a project are resolved automatically at the domain/host
 level (newer edit wins, deletions propagate). Sync errors are shown in the
 project header and logged to `~/.config/stool/sync.log`.
 
+## Command line
+
+Everything stool does to domains and `~/.ssh/config` is also available as
+one-shot commands — for scripts and GUI front-ends:
+
+```sh
+stool domains list --project web
+stool domain add --project web example.com      # resolves, checks TLS, links an ssh host by IP
+stool host upsert --alias web1 --hostname 203.0.113.10 --user deploy --dry-run   # shows the diff
+stool host upsert --rename-from web1 --alias web-1    # renamed in place, domains repointed
+stool sync
+```
+
+`stool help` lists all commands. Add `--json` for a stable, versioned JSON
+contract — see [docs/cli.md](docs/cli.md). Host edits change only the lines
+they must (other directives, comments and layout of hand-written blocks
+survive). The CLI and a running TUI can be used side by side: writes are
+locked and atomic, and the TUI merges changes made elsewhere instead of
+overwriting them.
+
 ## Development
 
 Tests first — see [CLAUDE.md](CLAUDE.md) for the TDD workflow and

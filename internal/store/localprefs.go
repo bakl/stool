@@ -1,6 +1,8 @@
 package store
 
 import (
+	"github.com/bakl/stool/internal/atomicfile"
+
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -58,7 +60,7 @@ func (p *LocalPrefs) Save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return atomicfile.WriteFile(path, data, 0o644, 0o755)
 }
 
 // HostSyncEnabled reports whether host definitions sync for the project on

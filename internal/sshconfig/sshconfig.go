@@ -5,7 +5,6 @@
 package sshconfig
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,6 +33,9 @@ type HostEntry struct {
 	// already taken by a hand-written block). The mapping lives right here
 	// in the block as a "# stool:canonical <name>" comment.
 	Canonical string
+	// Line is the 1-based line of the "Host" line in ~/.ssh/config (0 for
+	// entries not read from the file).
+	Line int
 }
 
 func Path() (string, error) {
@@ -51,15 +53,15 @@ func ListHosts() ([]HostEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(path)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
+	lines, err := readLines(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	return parseHosts(lines), nil
+}
 
+// parseHosts extracts the Host blocks from config lines.
+func parseHosts(lines []string) []HostEntry {
 	var hosts []HostEntry
 	var cur *HostEntry
 	inManaged := false
@@ -71,9 +73,7 @@ func ListHosts() ([]HostEntry, error) {
 		}
 	}
 
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 
 		switch trimmed {
@@ -104,10 +104,13 @@ func ListHosts() ([]HostEntry, error) {
 		}
 
 		key := strings.ToLower(fields[0])
+		if key != "host" && len(fields) < 2 {
+			continue // a bare keyword without a value
+		}
 		switch key {
 		case "host":
 			flush()
-			cur = &HostEntry{Alias: strings.Join(fields[1:], " "), Managed: inManaged}
+			cur = &HostEntry{Alias: strings.Join(fields[1:], " "), Managed: inManaged, Line: i + 1}
 		case "hostname":
 			if cur != nil {
 				cur.HostName = fields[1]
@@ -127,10 +130,7 @@ func ListHosts() ([]HostEntry, error) {
 		}
 	}
 	flush()
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	return hosts, nil
+	return hosts
 }
 
 // FindByAlias returns the host entry matching the given alias, if any.

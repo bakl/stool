@@ -23,6 +23,10 @@ import (
 const projectFile = "project.json"
 
 // slugify turns a project name into a safe directory name.
+// Slug is the file-system name of a project (its sync repo directory and
+// the suffix of derived host aliases).
+func Slug(name string) string { return slugify(name) }
+
 func slugify(name string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(name) {
@@ -427,15 +431,23 @@ func HostsRemoved(old, new []store.SyncedHost) []string {
 // whether the store changed (caller saves) and human-readable notes for any
 // failures — a broken remote must never block the app.
 func SyncProjects(s *store.Store) (bool, []string) {
+	changed, notes, _ := SyncProjectsMatching(s, nil)
+	return changed, notes
+}
+
+// SyncProjectsMatching is SyncProjects limited to the projects for which
+// only returns true (nil = all). It also returns the names of the projects
+// whose sync failed (their failure is among the notes too).
+func SyncProjectsMatching(s *store.Store, only func(name string) bool) (bool, []string, []string) {
 	if !Available() {
-		return false, nil
+		return false, nil, nil
 	}
 	prefs := store.LoadPrefs()
 	changed := false
-	var notes []string
+	var notes, failed []string
 	for i := range s.Projects {
 		p := &s.Projects[i]
-		if p.SyncRemote == "" {
+		if p.SyncRemote == "" || (only != nil && !only(p.Name)) {
 			continue
 		}
 		// Host sync is a MACHINE-LOCAL choice: disabled → neither export
@@ -449,6 +461,7 @@ func SyncProjects(s *store.Store) (bool, []string) {
 		merged, _, err := SyncProject(p)
 		if err != nil {
 			notes = append(notes, fmt.Sprintf("project %q sync: %v", p.Name, err))
+			failed = append(failed, p.Name)
 			continue
 		}
 		removed := HostsRemoved(p.Hosts, merged.Hosts)
@@ -464,5 +477,5 @@ func SyncProjects(s *store.Store) (bool, []string) {
 			}
 		}
 	}
-	return changed, notes
+	return changed, notes, failed
 }

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newHome points HOME at a fresh temp dir with a config dir and the given
@@ -120,14 +121,14 @@ func TestSyncWithoutRemoteCommitsLocally(t *testing.T) {
 	if !st.Initialized || st.Dirty != 0 || st.LastCommit == "" {
 		t.Fatalf("local commit missing: %+v", st)
 	}
-	// Local-only artifacts must be ignored by the repo: backup archives and
-	// the nested per-project sync repos.
+	// Local-only artifacts must be ignored by the repo: backup archives,
+	// the nested per-project sync repos and the cross-process lock files.
 	home, _ := os.UserHomeDir()
 	gi, err := os.ReadFile(filepath.Join(home, ".config", "stool", ".gitignore"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range []string{"backups/", "project-sync/"} {
+	for _, line := range []string{"backups/", "project-sync/", ".locks/"} {
 		if !strings.Contains(string(gi), line) {
 			t.Errorf(".gitignore missing %q: %q", line, gi)
 		}
@@ -148,5 +149,25 @@ func TestStartupAndQuitAreNoopsWhenUnconfigured(t *testing.T) {
 	}
 	if Initialized() {
 		t.Fatal("no-op paths must not create a repo")
+	}
+}
+
+func TestStatusDetailsWithoutRemote(t *testing.T) {
+	if !Available() {
+		t.Skip("git not installed")
+	}
+	newHome(t, `{"projects":[]}`)
+	if _, err := Sync(); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := Global()
+	if when, ok := r.LastCommitAt(); !ok || time.Since(when) > time.Minute {
+		t.Fatalf("last commit time: %v %v", when, ok)
+	}
+	if _, _, ok := r.AheadBehind(); ok {
+		t.Fatal("ahead/behind must be unknown without a remote-tracking ref")
+	}
+	if Slug("My Project!") != "my-project" {
+		t.Fatalf("slug: %q", Slug("My Project!"))
 	}
 }

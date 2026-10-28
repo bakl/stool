@@ -12,6 +12,7 @@ package gitsync
 
 import (
 	"github.com/bakl/stool/internal/cfgdir"
+	"github.com/bakl/stool/internal/lockfile"
 
 	"context"
 	"errors"
@@ -37,7 +38,33 @@ func lockRepo(dir string) func() {
 	mu, _ := repoMu.LoadOrStore(dir, &sync.Mutex{})
 	m := mu.(*sync.Mutex)
 	m.Lock()
-	return m.Unlock
+	// Another stool process (the CLI next to a running TUI) may sync the
+	// same repo: serialize across processes too. After repoLockWait we
+	// proceed anyway — git's own index.lock still refuses a real overlap,
+	// which surfaces as an ordinary sync error.
+	release, err := lockfile.Acquire("git-"+repoLockName(dir), repoLockWait)
+	return func() {
+		if err == nil {
+			release()
+		}
+		m.Unlock()
+	}
+}
+
+const repoLockWait = 2 * time.Minute
+
+// repoLockName names a repo's lock by its path inside the working
+// directory ("global" for the config repo itself).
+func repoLockName(dir string) string {
+	if base, err := configDir(); err == nil {
+		if rel, err := filepath.Rel(base, dir); err == nil && !strings.HasPrefix(rel, "..") {
+			if rel == "." {
+				return "global"
+			}
+			return rel
+		}
+	}
+	return dir
 }
 
 func configDir() (string, error) {
@@ -61,7 +88,7 @@ func Global() (Repo, error) {
 	// Backups are local archives; project-sync holds nested per-project
 	// repos; local.json is machine-local preferences — none of them belong
 	// in the global history.
-	return Repo{Dir: dir, ignore: []string{"backups/", "project-sync/", "local.json"}}, nil
+	return Repo{Dir: dir, ignore: []string{"backups/", "project-sync/", "local.json", ".locks/", ".*.stool-*"}}, nil
 }
 
 // git runs one git command inside the repo with the user's normal
@@ -144,6 +171,44 @@ func (r Repo) Status() Status {
 		st.LastCommit = when
 	}
 	return st
+}
+
+// LastCommitAt is the committer time of HEAD (ok=false without commits).
+func (r Repo) LastCommitAt() (time.Time, bool) {
+	if !r.Initialized() {
+		return time.Time{}, false
+	}
+	c, cancel := timeoutCtx()
+	defer cancel()
+	out, err := r.git(c, "log", "-1", "--format=%cI")
+	if err != nil || out == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, out)
+	return t, err == nil
+}
+
+// AheadBehind counts commits HEAD has that the remote-tracking ref of the
+// current branch lacks, and vice versa — as of the last fetch, offline.
+// ok=false when there is no remote-tracking ref.
+func (r Repo) AheadBehind() (ahead, behind int, ok bool) {
+	if !r.Initialized() {
+		return 0, 0, false
+	}
+	c, cancel := timeoutCtx()
+	defer cancel()
+	ref := "refs/remotes/origin/" + r.currentBranch()
+	if _, err := r.git(c, "rev-parse", "--verify", "--quiet", ref); err != nil {
+		return 0, 0, false
+	}
+	out, err := r.git(c, "rev-list", "--left-right", "--count", "HEAD..."+ref)
+	if err != nil {
+		return 0, 0, false
+	}
+	if _, err := fmt.Sscanf(out, "%d %d", &ahead, &behind); err != nil {
+		return 0, 0, false
+	}
+	return ahead, behind, true
 }
 
 // EnsureRepo initializes the repo on first use: git init on a "main" branch,

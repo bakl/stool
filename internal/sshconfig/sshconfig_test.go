@@ -232,9 +232,8 @@ func TestUpsertWorksWithoutSSHDir(t *testing.T) {
 }
 
 func TestUpsertRenameLeavesOldBlock(t *testing.T) {
-	// Documents the known rename limitation the UI compensates for
-	// (saveSSHHostForm calls DeleteHost(old) itself): UpsertHost alone,
-	// given a new alias, appends rather than renames.
+	// UpsertHost matches by alias only: given a new alias it appends rather
+	// than renames — renames go through Apply(OpRename(old, new), OpUpsert(h)).
 	path := setHome(t)
 	writeConfig(t, path, sampleConfig)
 
@@ -243,6 +242,6 @@ func TestUpsertRenameLeavesOldBlock(t *testing.T) {
 	}
 	content := readConfig(t, path)
 	if !strings.Contains(content, "Host ext\n") || !strings.Contains(content, "Host ext-renamed") {
-		t.Errorf("expected both old and new blocks (UI deletes old itself):\n%s", content)
+		t.Errorf("expected both old and new blocks (UpsertHost doesn't rename):\n%s", content)
 	}
 }
