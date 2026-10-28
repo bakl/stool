@@ -6,6 +6,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -149,7 +150,7 @@ func newDomainDTO(p *store.Project, hosts []sshconfig.HostEntry, d *store.Domain
 func newHostDTO(s *store.Store, hosts []sshconfig.HostEntry, h sshconfig.HostEntry) hostDTO {
 	path, _ := sshconfig.Path()
 	out := hostDTO{
-		ID: h.Alias, Alias: h.Alias,
+		ID: hostID(hosts, h), Alias: h.Alias,
 		HostName: str(h.HostName), User: str(h.User), Port: str(h.Port),
 		IdentityFile: str(h.IdentityFile), Comment: str(h.Comment),
 		Managed: h.Managed, Canonical: str(h.Canonical), Pattern: isPattern(h.Alias),
@@ -172,6 +173,17 @@ func newHostDTO(s *store.Store, hosts []sshconfig.HostEntry, h sshconfig.HostEnt
 		}
 	}
 	return out
+}
+
+// hostID is the alias, made unique for a block that repeats an earlier
+// block's name (ssh allows that — "Host *" twice is common): "<alias>@<line>".
+func hostID(hosts []sshconfig.HostEntry, h sshconfig.HostEntry) string {
+	for _, o := range hosts {
+		if o.Alias == h.Alias && o.Line < h.Line {
+			return h.Alias + "@" + strconv.Itoa(h.Line)
+		}
+	}
+	return h.Alias
 }
 
 // isPattern reports wildcard or multi-name Host lines, which are not

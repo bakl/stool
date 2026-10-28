@@ -4,6 +4,7 @@ import (
 	"github.com/bakl/stool/internal/atomicfile"
 	"github.com/bakl/stool/internal/cfgdir"
 	"github.com/bakl/stool/internal/lockfile"
+	"github.com/bakl/stool/internal/sshconfig"
 
 	"encoding/json"
 	"fmt"
@@ -140,6 +141,36 @@ type Project struct {
 	SyncRemote string `json:"syncRemote,omitempty"`
 }
 
+// NormalizeHostRefs drops inline comments from every ssh host name the
+// project stores (links and synced hosts): older versions read
+// "Host web # prod" as "web # prod", a name ssh doesn't know. Synced hosts
+// that collapse onto one name keep the most recently edited definition.
+// Deterministic, so every machine converges on the same clean data.
+func (p *Project) NormalizeHostRefs() {
+	for i := range p.Domains {
+		d := &p.Domains[i]
+		d.SSHHostName = sshconfig.CleanAlias(d.SSHHostName)
+		d.SSHOverride = sshconfig.CleanAlias(d.SSHOverride)
+	}
+	if p.Hosts == nil {
+		return
+	}
+	hosts := []SyncedHost{}
+	at := map[string]int{}
+	for _, h := range p.Hosts {
+		h.Alias = sshconfig.CleanAlias(h.Alias)
+		if j, ok := at[h.Alias]; ok {
+			if h.UpdatedAt.After(hosts[j].UpdatedAt) {
+				hosts[j] = h
+			}
+			continue
+		}
+		at[h.Alias] = len(hosts)
+		hosts = append(hosts, h)
+	}
+	p.Hosts = hosts
+}
+
 // FindHost returns the synced host definition with the given canonical
 // alias, or nil.
 func (p *Project) FindHost(alias string) *SyncedHost {
@@ -179,9 +210,21 @@ func Load() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	s, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	return s, nil
+}
+
+// Parse decodes data.json content (normalized, as Load returns it).
+func Parse(data []byte) (*Store, error) {
 	var s Store
 	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", path, err)
+		return nil, err
+	}
+	for i := range s.Projects {
+		s.Projects[i].NormalizeHostRefs()
 	}
 	return &s, nil
 }

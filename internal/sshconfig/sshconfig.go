@@ -93,13 +93,16 @@ func parseHosts(lines []string) []HostEntry {
 		}
 		if strings.HasPrefix(trimmed, canonicalPfx) {
 			if cur != nil {
-				cur.Canonical = strings.TrimSpace(strings.TrimPrefix(trimmed, canonicalPfx))
+				cur.Canonical = CleanAlias(strings.TrimPrefix(trimmed, canonicalPfx))
 			}
 			continue
 		}
 
-		fields := strings.Fields(trimmed)
-		if len(fields) == 0 || strings.HasPrefix(trimmed, "#") {
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		fields := stripComment(strings.Fields(trimmed))
+		if len(fields) == 0 {
 			continue
 		}
 
@@ -131,6 +134,24 @@ func parseHosts(lines []string) []HostEntry {
 	}
 	flush()
 	return hosts
+}
+
+// stripComment cuts a directive's tokens at an inline comment: OpenSSH
+// ends the arguments at a token that starts with "#", so "Host web # prod"
+// declares the host "web".
+func stripComment(fields []string) []string {
+	for i, f := range fields {
+		if strings.HasPrefix(f, "#") {
+			return fields[:i]
+		}
+	}
+	return fields
+}
+
+// CleanAlias drops an inline comment from a host name ("web # prod" →
+// "web"). Older versions kept it, storing names ssh doesn't know.
+func CleanAlias(name string) string {
+	return strings.Join(stripComment(strings.Fields(name)), " ")
 }
 
 // FindByAlias returns the host entry matching the given alias, if any.

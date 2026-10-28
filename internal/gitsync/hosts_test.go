@@ -427,3 +427,51 @@ func TestApplyDeletionGuardedByOtherReferences(t *testing.T) {
 		t.Fatal("a block still referenced by another project's domain must survive")
 	}
 }
+
+// --- repair of derived blocks older versions named after a comment ----------
+
+func TestApplyRepairsDerivedBlockNamedLikeItsSource(t *testing.T) {
+	// Older stool read "Host x # timeweb" as the name "x # timeweb" and, on
+	// sync, derived "Host x # timeweb-acme" for it — which ssh reads as a
+	// second "x". Apply must re-create it under a real derived name and
+	// leave the hand-written block alone.
+	t.Setenv("HOME", t.TempDir())
+	handWritten := "Host x # timeweb\nHostName 9.9.9.9\nUser root\n"
+	writeSSHConfigFile(t, handWritten+"\n# >>> stool managed >>>\nHost x # timeweb-acme\n    # stool:canonical x # timeweb\n    HostName 9.9.9.9\n    User root\n    IdentityFile ~/.ssh/acme\n# <<< stool managed <<<\n")
+	s := &store.Store{Projects: []store.Project{{Name: "acme",
+		Domains: []store.Domain{{Host: "a.com", SSHHostName: "x # timeweb"}},
+		Hosts:   []store.SyncedHost{{Alias: "x # timeweb", HostName: "9.9.9.9", User: "root"}},
+	}}}
+	s.Projects[0].NormalizeHostRefs() // as Load / readProjectFile do
+	p := &s.Projects[0]
+
+	notes := ApplySyncedHosts(s, p, nil)
+
+	got := readSSHConfigRaw(t)
+	if !strings.HasPrefix(got, handWritten) {
+		t.Fatalf("hand-written block touched:\n%s", got)
+	}
+	hosts, _ := sshconfig.ListHosts()
+	var derived []sshconfig.HostEntry
+	for _, h := range hosts {
+		if h.Canonical != "" {
+			derived = append(derived, h)
+		}
+	}
+	if len(hosts) != 2 || len(derived) != 1 || derived[0].Alias != "x-acme" || derived[0].Canonical != "x" {
+		t.Fatalf("want one hand-written x + derived x-acme, got %+v\n%s", hosts, got)
+	}
+	if derived[0].IdentityFile != "~/.ssh/acme" {
+		t.Fatal("the derived block's local IdentityFile must survive the repair")
+	}
+	if len(notes) == 0 {
+		t.Fatal("the repair must be reported")
+	}
+
+	// Idempotent: a second apply changes nothing.
+	before := readSSHConfigRaw(t)
+	ApplySyncedHosts(s, p, nil)
+	if readSSHConfigRaw(t) != before {
+		t.Fatalf("second apply changed the config:\n%s", readSSHConfigRaw(t))
+	}
+}

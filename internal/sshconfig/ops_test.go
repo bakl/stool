@@ -262,3 +262,99 @@ func TestRenameEditsInPlace(t *testing.T) {
 		t.Fatal("renaming onto an existing alias must fail")
 	}
 }
+
+// Inline comments: OpenSSH ends a directive's arguments at a token that
+// starts with "#", so "Host web # prod" names the host "web".
+
+const inlineCommented = `Host web # prod
+    HostName 1.1.1.1 # main ip
+    IdentityFile ~/.ssh/k # deploy key
+`
+
+func TestInlineCommentIsNotPartOfValues(t *testing.T) {
+	path := setHome(t)
+	writeConfig(t, path, inlineCommented)
+	hosts, err := ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hosts[0]
+	if h.Alias != "web" || h.HostName != "1.1.1.1" || h.IdentityFile != "~/.ssh/k" {
+		t.Fatalf("%+v", h)
+	}
+}
+
+func TestEditKeepsInlineComments(t *testing.T) {
+	path := setHome(t)
+	writeConfig(t, path, inlineCommented)
+	hosts, _ := ListHosts()
+	h := hosts[0]
+	h.User = "deploy"
+	if err := UpsertHost(h); err != nil {
+		t.Fatal(err)
+	}
+	want := inlineCommented + "    User deploy\n"
+	if got := readConfig(t, path); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if _, err := Apply(OpRename("web", "web2")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readConfig(t, path); !strings.HasPrefix(got, "Host web2 # prod\n") {
+		t.Fatalf("rename must keep the Host line's comment:\n%s", got)
+	}
+}
+
+func TestAliasWithCommentIsNeverWritten(t *testing.T) {
+	path := setHome(t)
+	if err := UpsertHost(HostEntry{Alias: "db # old name", HostName: "2.2.2.2", Canonical: "x # y"}); err != nil {
+		t.Fatal(err)
+	}
+	got := readConfig(t, path)
+	if !strings.Contains(got, "Host db\n") || !strings.Contains(got, "# stool:canonical x\n") {
+		t.Fatalf("names must be written without the comment:\n%s", got)
+	}
+}
+
+// What older stool versions left behind: a derived block whose name, as
+// ssh reads it, is the same as the hand-written block it was derived from.
+const brokenDerived = `Host x # timeweb
+HostName 9.9.9.9
+User root
+
+# >>> stool managed >>>
+Host x # timeweb-acme
+    # stool:canonical x # timeweb
+    HostName 9.9.9.9
+    User root
+# <<< stool managed <<<
+`
+
+func TestDerivedAndHandWrittenNamesakesAreTargetedApart(t *testing.T) {
+	path := setHome(t)
+	writeConfig(t, path, brokenDerived)
+	hosts, _ := ListHosts()
+	if len(hosts) != 2 || hosts[0].Alias != "x" || hosts[1].Alias != "x" || hosts[1].Canonical != "x" || hosts[0].Canonical != "" {
+		t.Fatalf("%+v", hosts)
+	}
+
+	derived := hosts[1]
+	derived.User = "admin"
+	if err := UpsertHost(derived); err != nil {
+		t.Fatal(err)
+	}
+	got := readConfig(t, path)
+	if !strings.HasPrefix(got, "Host x # timeweb\nHostName 9.9.9.9\nUser root\n") {
+		t.Fatalf("editing the derived block touched the hand-written one:\n%s", got)
+	}
+	if !strings.Contains(got, "    User admin\n# <<< stool managed") {
+		t.Fatalf("derived block not edited:\n%s", got)
+	}
+
+	if _, err := Apply(OpDeleteEntry(hosts[1])); err != nil {
+		t.Fatal(err)
+	}
+	if got := readConfig(t, path); !strings.HasPrefix(got, "Host x # timeweb\n") || strings.Contains(got, "stool:canonical") {
+		t.Fatalf("deleting the derived block must leave the hand-written one:\n%s", got)
+	}
+}

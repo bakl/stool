@@ -156,7 +156,10 @@ Conventions:
 }
 ```
 
-- `id` is the alias.
+- `id` is the alias, unique: a block that repeats an earlier block's name
+  (ssh allows it — `Host *` twice is common) gets `<alias>@<line>`. Names
+  never include an inline comment: ssh reads `Host web # prod` as `web`, and
+  so does stool. Commands take the alias.
 - `managed: true` means the block is inside stool's managed section.
   `false` means a hand-written block. stool edits hand-written blocks
   **in place** and never moves them.

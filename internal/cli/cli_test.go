@@ -469,3 +469,19 @@ func TestJSONEnvelopeEvenWithoutACommand(t *testing.T) {
 	e.fails("usage", 2, "-x", "version")    // a stray flag before the command
 	e.fails("usage", 2, "domain", "--json") // incomplete command
 }
+
+func TestHostIDsAreUnique(t *testing.T) {
+	// ssh allows several blocks with one name (Host * twice is common);
+	// ids must still be unique for a GUI to key rows on.
+	e := newEnv(t, oneProject, "Host *\n    ServerAliveInterval 30\n\nHost web\n    HostName 1.1.1.1\n\nHost *\n    ForwardAgent no\n")
+	var d struct {
+		Hosts []struct {
+			ID    string `json:"id"`
+			Alias string `json:"alias"`
+		} `json:"hosts"`
+	}
+	e.ok(&d, "hosts", "list")
+	if len(d.Hosts) != 3 || d.Hosts[0].ID != "*" || d.Hosts[1].ID != "web" || d.Hosts[2].ID != "*@7" || d.Hosts[2].Alias != "*" {
+		t.Fatalf("%+v", d.Hosts)
+	}
+}

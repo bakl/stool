@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -30,12 +31,16 @@ var (
 // survive. Only a genuinely new alias gets appended to the managed section
 // (creating it if it doesn't exist yet).
 func OpUpsert(h HostEntry) Op {
+	h.Alias, h.Canonical = CleanAlias(h.Alias), CleanAlias(h.Canonical)
 	return func(lines []string) ([]string, error) {
 		if err := validatePort(h.Port); err != nil {
 			return nil, err
 		}
+		if h.Alias == "" {
+			return nil, errors.New("empty host alias")
+		}
 
-		if blockStart, blockEnd := findHostBlockInLines(lines, h.Alias); blockStart != -1 {
+		if blockStart, blockEnd := findBlock(lines, h.Alias, h.Canonical); blockStart != -1 {
 			bodyEnd := blockBodyEnd(lines, blockStart, blockEnd)
 			newLines := append([]string{}, lines[:blockStart]...)
 			newLines = append(newLines, mergeHostBlock(lines[blockStart:bodyEnd], h)...)
@@ -65,8 +70,19 @@ func OpUpsert(h HostEntry) Op {
 // separator, a heading comment of the next block — is kept (minus a now
 // doubled blank line). No-op if the alias isn't found.
 func OpDelete(alias string) Op {
+	return deleteBlock(alias, "")
+}
+
+// OpDeleteEntry is OpDelete for a parsed entry: a derived block is matched
+// by its canonical marker too, so it is told apart from a hand-written
+// block that ssh reads under the same name.
+func OpDeleteEntry(h HostEntry) Op {
+	return deleteBlock(h.Alias, h.Canonical)
+}
+
+func deleteBlock(alias, canonical string) Op {
 	return func(lines []string) ([]string, error) {
-		blockStart, blockEnd := findHostBlockInLines(lines, alias)
+		blockStart, blockEnd := findBlock(lines, alias, canonical)
 		if blockStart == -1 {
 			return lines, nil
 		}
@@ -86,19 +102,20 @@ func OpDelete(alias string) Op {
 // OpRename renames a Host block in place (it keeps its position, section
 // and contents). Fails if oldAlias is missing or newAlias is taken.
 func OpRename(oldAlias, newAlias string) Op {
+	oldAlias, newAlias = CleanAlias(oldAlias), CleanAlias(newAlias)
 	return func(lines []string) ([]string, error) {
 		if oldAlias == newAlias {
 			return lines, nil
 		}
-		if s, _ := findHostBlockInLines(lines, newAlias); s != -1 {
+		if s, _ := findBlock(lines, newAlias, ""); s != -1 {
 			return nil, fmt.Errorf("%w: %s", ErrHostExists, newAlias)
 		}
-		start, _ := findHostBlockInLines(lines, oldAlias)
+		start, _ := findBlock(lines, oldAlias, "")
 		if start == -1 {
 			return nil, fmt.Errorf("%w: %s", ErrHostNotFound, oldAlias)
 		}
 		newLines := append([]string{}, lines...)
-		newLines[start] = "Host " + newAlias
+		newLines[start] = setHostLineAlias(lines[start], newAlias)
 		return newLines, nil
 	}
 }
@@ -154,7 +171,7 @@ func mergeHostBlock(body []string, h HostEntry) []string {
 
 	out := []string{body[0]}
 	if orig.Alias != h.Alias {
-		out[0] = "Host " + h.Alias
+		out[0] = setHostLineAlias(body[0], h.Alias)
 	}
 	seen := map[string]bool{}
 	lastDirective := 0 // index in out after which new directives go
@@ -182,7 +199,7 @@ func mergeHostBlock(body []string, h HostEntry) []string {
 		key := strings.ToLower(strings.Fields(t)[0])
 		if wv, ok := want[key]; ok && wv != have[key] {
 			if !seen[key] && wv != "" {
-				out = append(out, indent+directiveName(key)+" "+wv)
+				out = append(out, indent+directiveName(key)+" "+wv+inlineComment(l))
 				lastDirective = len(out)
 			}
 			seen[key] = true
@@ -368,40 +385,85 @@ func findManagedSection(lines []string) (int, int) {
 	return start, end
 }
 
-// findHostBlockInLines finds a "Host <alias>" block within lines (relative
-// indices), returning [start, end) covering the Host line through the line
-// before the next Host line, a managed-section marker, or end of slice —
-// whichever comes first. The marker check matters when this is called on a
-// whole-file slice (as opposed to the managed section's already-isolated
-// inner slice): without it, a block immediately preceding
-// "# >>> stool managed >>>" would swallow the marker line itself when
-// deleted or rewritten.
-func findHostBlockInLines(lines []string, alias string) (int, int) {
-	start := -1
-	for i, l := range lines {
-		fields := strings.Fields(strings.TrimSpace(l))
-		if len(fields) >= 2 && strings.EqualFold(fields[0], "host") && strings.Join(fields[1:], " ") == alias {
-			start = i
-			break
+// findBlock locates the block to edit for alias (compared without inline
+// comments). A derived block (canonical set) only matches its own marker,
+// so it is never confused with a hand-written block ssh reads under the
+// same name; a plain name prefers a block without a marker. Returns
+// [start, end): the Host line through the line before the next Host line,
+// a managed-section marker, or end of slice — whichever comes first. The
+// marker check matters on a whole-file slice: without it, a block right
+// before "# >>> stool managed >>>" would swallow the marker when deleted or
+// rewritten.
+func findBlock(lines []string, alias, canonical string) (int, int) {
+	alias, canonical = CleanAlias(alias), CleanAlias(canonical)
+	fbStart, fbEnd := -1, -1
+	for start := range lines {
+		if a, ok := hostLineAlias(lines[start]); !ok || a != alias {
+			continue
+		}
+		end := blockEnd(lines, start)
+		if blockCanonical(lines[start+1:end]) == canonical {
+			return start, end
+		}
+		if canonical == "" && fbStart == -1 {
+			fbStart, fbEnd = start, end
 		}
 	}
-	if start == -1 {
-		return -1, -1
-	}
-	end := len(lines)
+	return fbStart, fbEnd
+}
+
+func blockEnd(lines []string, start int) int {
 	for i := start + 1; i < len(lines); i++ {
 		trimmed := strings.TrimSpace(lines[i])
 		if trimmed == managedStart || trimmed == managedEnd {
-			end = i
-			break
+			return i
 		}
-		fields := strings.Fields(trimmed)
-		if len(fields) >= 1 && strings.EqualFold(fields[0], "host") {
-			end = i
-			break
+		if _, ok := hostLineAlias(lines[i]); ok {
+			return i
 		}
 	}
-	return start, end
+	return len(lines)
+}
+
+// hostLineAlias returns the name a "Host" line declares (inline comment
+// excluded); ok is false for any other line.
+func hostLineAlias(l string) (string, bool) {
+	fields := stripComment(strings.Fields(strings.TrimSpace(l)))
+	if len(fields) == 0 || !strings.EqualFold(fields[0], "host") {
+		return "", false
+	}
+	return strings.Join(fields[1:], " "), true
+}
+
+func blockCanonical(body []string) string {
+	for _, l := range body {
+		if t := strings.TrimSpace(l); strings.HasPrefix(t, canonicalPfx) {
+			return CleanAlias(strings.TrimPrefix(t, canonicalPfx))
+		}
+	}
+	return ""
+}
+
+// inlineComment returns a directive line's trailing comment (with its
+// leading space), or "".
+func inlineComment(l string) string {
+	if loc := inlineCommentRe.FindStringIndex(l); loc != nil {
+		return " " + l[loc[0]+1:]
+	}
+	return ""
+}
+
+var inlineCommentRe = regexp.MustCompile(`[ \t]#`)
+
+// setHostLineAlias rewrites the name on a Host line, keeping its
+// indentation, keyword spelling and inline comment.
+func setHostLineAlias(line, alias string) string {
+	indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+	kw := "Host"
+	if f := strings.Fields(line); len(f) > 0 {
+		kw = f[0]
+	}
+	return indent + kw + " " + alias + inlineComment(line)
 }
 
 func readLines(path string) ([]string, error) {

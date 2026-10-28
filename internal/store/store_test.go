@@ -1,6 +1,8 @@
 package store
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -116,5 +118,32 @@ func TestRemoveProjectAndDomain(t *testing.T) {
 	}
 	if p.FindDomain("x") != nil {
 		t.Error("removed domain still findable")
+	}
+}
+
+func TestLoadDropsInlineCommentsFromHostRefs(t *testing.T) {
+	// Older versions read "Host web # prod" as the name "web # prod" and
+	// stored it in links and synced hosts. ssh calls that host "web".
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".config", "stool")
+	_ = os.MkdirAll(dir, 0o755)
+	data := `{"projects":[{"name":"p",
+	  "domains":[{"host":"a.com","sshHostName":"web # prod"},{"host":"b.com","sshOverride":"db #x"}],
+	  "hosts":[{"alias":"web # prod","hostName":"1.1.1.1","updatedAt":"2026-01-01T00:00:00Z"},
+	           {"alias":"web","hostName":"2.2.2.2","updatedAt":"2026-02-01T00:00:00Z"}]}]}`
+	if err := os.WriteFile(filepath.Join(dir, "data.json"), []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &s.Projects[0]
+	if p.Domains[0].SSHHostName != "web" || p.Domains[1].SSHOverride != "db" {
+		t.Fatalf("links: %+v", p.Domains)
+	}
+	if len(p.Hosts) != 1 || p.Hosts[0].Alias != "web" || p.Hosts[0].HostName != "2.2.2.2" {
+		t.Fatalf("synced hosts must collapse to the newest clean entry: %+v", p.Hosts)
 	}
 }

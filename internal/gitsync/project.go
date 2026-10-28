@@ -91,6 +91,8 @@ func readProjectFile(r Repo) (*store.Project, error) {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", projectFile, err)
 	}
+	// Machines on older versions may still push names with inline comments.
+	p.NormalizeHostRefs()
 	return &p, nil
 }
 

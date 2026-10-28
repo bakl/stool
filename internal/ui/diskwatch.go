@@ -43,11 +43,11 @@ func readDisk() (raw []byte, s *store.Store, ok bool) {
 	if err != nil {
 		return nil, nil, false
 	}
-	var parsed store.Store
-	if json.Unmarshal(raw, &parsed) != nil {
+	parsed, err := store.Parse(raw)
+	if err != nil {
 		return nil, nil, false
 	}
-	return raw, &parsed, true
+	return raw, parsed, true
 }
 
 // diskChanged reports whether data.json differs from what this TUI last

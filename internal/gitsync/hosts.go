@@ -183,9 +183,13 @@ func ApplySyncedHosts(s *store.Store, p *store.Project, removed []string) []stri
 	byAlias := map[string]*sshconfig.HostEntry{}
 	byCanonical := map[string]*sshconfig.HostEntry{}
 	taken := map[string]bool{}
+	named := map[string]int{} // blocks per alias
 	for i := range hosts {
 		h := &hosts[i]
-		byAlias[h.Alias] = h
+		named[h.Alias]++
+		if h.Canonical == "" || byAlias[h.Alias] == nil {
+			byAlias[h.Alias] = h // a plain block wins a shared name
+		}
 		taken[h.Alias] = true
 		if h.Canonical != "" {
 			byCanonical[h.Canonical] = h
@@ -199,6 +203,23 @@ func ApplySyncedHosts(s *store.Store, p *store.Project, removed []string) []stri
 	}
 
 	for _, h := range p.Hosts {
+		// 0. A derived block that ssh can't tell from another block (older
+		// versions named it after an inline comment: "Host x # t-acme" is
+		// just "x") → re-create it under a real derived name.
+		if der := byCanonical[h.Alias]; der != nil && (der.Alias == h.Alias || named[der.Alias] > 1) {
+			e := *der // keeps the local IdentityFile
+			e.Alias = deriveHostAlias(h.Alias, p.Name, taken)
+			taken[e.Alias] = true
+			e.HostName, e.User, e.Port, e.Comment = h.HostName, h.User, h.Port, h.Comment
+			if _, err := sshconfig.Apply(sshconfig.OpDeleteEntry(*der), sshconfig.OpUpsert(e)); err != nil {
+				notes = append(notes, fmt.Sprintf("host %s: %v", h.Alias, err))
+				continue
+			}
+			named[der.Alias]--
+			notes = append(notes, fmt.Sprintf(
+				"host %q: derived block had no name of its own — re-created as %q", h.Alias, e.Alias))
+			continue
+		}
 		// 1. A derived block already maps this canonical name → update it.
 		if der := byCanonical[h.Alias]; der != nil {
 			if !sameHostDef(h, *der) {
@@ -251,7 +272,7 @@ func ApplySyncedHosts(s *store.Store, p *store.Project, removed []string) []stri
 		if block == nil || !block.Managed {
 			continue // unknown or hand-written — never delete
 		}
-		if err := sshconfig.DeleteHost(block.Alias); err != nil {
+		if _, err := sshconfig.Apply(sshconfig.OpDeleteEntry(*block)); err != nil {
 			notes = append(notes, fmt.Sprintf("removing host %s: %v", block.Alias, err))
 		}
 	}
