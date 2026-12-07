@@ -82,7 +82,7 @@ func domainResult(s *store.Store, project, host string) (domainDTO, error) {
 	if err != nil {
 		return domainDTO{}, err
 	}
-	return newDomainDTO(p, hosts, d), nil
+	return newDomainDTO(s, p, hosts, d), nil
 }
 
 // ---- read-only ----
@@ -138,7 +138,7 @@ func cmdDomainsList(a *args) (any, error) {
 			continue
 		}
 		for di := range p.Domains {
-			out = append(out, newDomainDTO(p, hosts, &p.Domains[di]))
+			out = append(out, newDomainDTO(s, p, hosts, &p.Domains[di]))
 		}
 	}
 	return map[string]any{"domains": out}, nil
@@ -343,7 +343,7 @@ func cmdDomainProbe(a *args) (any, error) {
 	if p = s.FindProject(project); p != nil {
 		for _, h := range targets {
 			if d := p.FindDomain(h); d != nil {
-				out = append(out, newDomainDTO(p, hosts, d))
+				out = append(out, newDomainDTO(s, p, hosts, d))
 			}
 			if msg, ok := errs[h]; ok {
 				errList = append(errList, map[string]string{"id": domainID(project, h), "message": msg})
@@ -533,9 +533,30 @@ func cmdHostUpsert(a *args) (any, error) {
 		for i := range s.Projects {
 			all[i] = &s.Projects[i]
 		}
+		// A rename moves this machine's password-auth state to the new
+		// name (core.RenameMachineAuth).
+		var oldKey string
+		var oldSaved bool
+		if rename && existing != nil {
+			oldKey = core.HostVaultKey(*existing)
+			_, oldSaved = core.MachineState(s, core.HostKeys(*existing))
+		}
 		var err error
 		if res, err = core.SaveHost(s, entry, editing, all, false); err != nil {
 			return err
+		}
+		if h, ok := core.HostByAlias(res.Hosts, alias); ok && oldKey != "" {
+			newKey := core.HostVaultKey(h)
+			if err := core.RenameMachineAuth(oldKey, newKey); err != nil {
+				return err
+			}
+			if oldSaved {
+				// The vault entry stays under the old name until the next
+				// vault write; lookups follow it.
+				if err := core.RecordLegacyVaultKey(oldKey, newKey); err != nil {
+					return err
+				}
+			}
 		}
 		if linkTo != nil {
 			oldKey := linkTo.VaultKey()
@@ -574,8 +595,13 @@ func cmdHostRm(a *args) (any, error) {
 	var res core.HostWrite
 	if _, err := mutate(func(s *store.Store) error {
 		var err error
-		res, err = core.DeleteHost(s, alias, false)
-		return err
+		if res, err = core.DeleteHost(s, alias, false); err != nil {
+			return err
+		}
+		// The block is gone: so is this machine's state for its name (a new
+		// block taking the name later is another machine). Linked domains
+		// were re-derived by DeleteHost.
+		return core.ForgetMachineAuth([]string{"host:" + alias, core.HostVaultKey(*existing)})
 	}); err != nil {
 		return nil, err
 	}

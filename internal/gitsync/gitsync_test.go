@@ -128,7 +128,7 @@ func TestSyncWithoutRemoteCommitsLocally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range []string{"backups/", "project-sync/", ".locks/"} {
+	for _, line := range []string{"backups/", "project-sync/", ".locks/", "local.json", "hostauth.json"} {
 		if !strings.Contains(string(gi), line) {
 			t.Errorf(".gitignore missing %q: %q", line, gi)
 		}

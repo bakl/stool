@@ -101,3 +101,49 @@ func TestResetMovesFileAside(t *testing.T) {
 		t.Errorf("second Reset: got %q, %v", bak2, err)
 	}
 }
+
+// Two handles on one vault (the TUI and a CLI call) must not overwrite
+// each other's entries: every write folds in what is on disk now.
+func TestWritesMergeWithOtherHandles(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	a := New()
+	if err := a.Create("m"); err != nil {
+		t.Fatal(err)
+	}
+	b := New()
+	if err := b.Unlock("m"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Set("host:b", "pb"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Set("host:a", "pa"); err != nil { // a's memory predates b's write
+		t.Fatal(err)
+	}
+	if err := b.Delete("host:none"); err != nil {
+		t.Fatal(err)
+	}
+	c := New()
+	if err := c.Unlock("m"); err != nil {
+		t.Fatal(err)
+	}
+	if pw, _ := c.Get("host:a"); pw != "pa" {
+		t.Fatalf("host:a = %q", pw)
+	}
+	if pw, _ := c.Get("host:b"); pw != "pb" {
+		t.Fatalf("host:b = %q (lost to a stale handle)", pw)
+	}
+}
+
+func TestCreateRefusesAnExistingVault(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := New().Create("one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := New().Create("two"); err != ErrExists {
+		t.Fatalf("second create: %v", err)
+	}
+	if err := New().Unlock("one"); err != nil {
+		t.Fatalf("first vault must be untouched: %v", err)
+	}
+}

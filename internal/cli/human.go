@@ -110,9 +110,13 @@ func textHosts(data any) string {
 		if h.Managed {
 			kind = "managed"
 		}
-		rows = append(rows, []string{h.Alias, dash(h.HostName), dash(h.User), dash(h.Port), kind, fmt.Sprint(len(h.Linked))})
+		auth := "-"
+		if !h.Pattern {
+			auth = authText(h.PasswordAuth, h.PasswordSaved)
+		}
+		rows = append(rows, []string{h.Alias, dash(h.HostName), dash(h.User), dash(h.Port), kind, fmt.Sprint(len(h.Linked)), auth})
 	}
-	return table("ALIAS\tHOSTNAME\tUSER\tPORT\tKIND\tDOMAINS", rows)
+	return table("ALIAS\tHOSTNAME\tUSER\tPORT\tKIND\tDOMAINS\tAUTH", rows)
 }
 
 func textHostWrite(data any) string {
@@ -164,4 +168,31 @@ func textSyncStatus(data any) string {
 		out += line("project "+p["project"].(string), p)
 	}
 	return out
+}
+
+func authText(passwordAuth, saved bool) string {
+	out := "key"
+	if passwordAuth {
+		out = "password"
+	}
+	if saved {
+		out += " (saved)"
+	}
+	return out
+}
+
+func textHostAuth(data any) string {
+	h := data.(map[string]any)["host"].(hostDTO)
+	return h.Alias + ": " + authText(h.PasswordAuth, h.PasswordSaved) + "\n"
+}
+
+func textVaultStatus(data any) string {
+	if data.(map[string]any)["exists"] == true {
+		return "vault exists\n"
+	}
+	return "no vault yet\n"
+}
+
+func textVaultGet(data any) string {
+	return fmt.Sprintln(data.(map[string]any)["password"])
 }

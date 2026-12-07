@@ -353,6 +353,11 @@ func (m Model) openSSHSession(d *store.Domain) (tea.Model, tea.Cmd) {
 // projects) that resolves to the same vault key, since they all share one
 // saved password for that host/IP.
 func (m *Model) markPasswordSaved(key string, saved bool) {
+	if !saved {
+		// Also the machine's own state outside any domain (set through
+		// the CLI for its ssh host), so nothing reports it saved anymore.
+		_ = core.SetMachineSaved(m.store, core.KeysForVaultKey(m.sshHosts, key), key, false)
+	}
 	for pi := range m.store.Projects {
 		for di := range m.store.Projects[pi].Domains {
 			d := &m.store.Projects[pi].Domains[di]
@@ -365,9 +370,10 @@ func (m *Model) markPasswordSaved(key string, saved bool) {
 }
 
 // equivalentVaultKeys lists every vault key identifying d's machine (see
-// core.EquivalentVaultKeys).
+// core.EquivalentVaultKeys), plus names its password was saved under
+// before a host rename (core.VaultLookupKeys).
 func (m *Model) equivalentVaultKeys(d *store.Domain) []string {
-	return core.EquivalentVaultKeys(m.sshHosts, d)
+	return core.VaultLookupKeys(core.EquivalentVaultKeys(m.sshHosts, d))
 }
 
 // vaultPassword looks up the saved password for d across its equivalent
@@ -392,6 +398,11 @@ func (m *Model) resyncDomainAuthState(d *store.Domain, oldKey string) {
 // domain sharing the same vault key — it's a property of the host, not any
 // one domain pointing at it.
 func (m *Model) markPasswordAuth(key string, forced bool) {
+	if !forced {
+		// Also the machine's own state outside any domain (set through
+		// the CLI for its ssh host), or the host would stay forced.
+		_ = core.SetMachineAuth(m.store, core.KeysForVaultKey(m.sshHosts, key), key, false)
+	}
 	for pi := range m.store.Projects {
 		for di := range m.store.Projects[pi].Domains {
 			d := &m.store.Projects[pi].Domains[di]

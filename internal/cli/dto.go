@@ -13,6 +13,7 @@ import (
 	"github.com/bakl/stool/internal/core"
 	"github.com/bakl/stool/internal/gitsync"
 	"github.com/bakl/stool/internal/sshconfig"
+	"github.com/bakl/stool/internal/sshlaunch"
 	"github.com/bakl/stool/internal/store"
 	"github.com/bakl/stool/internal/whois"
 )
@@ -87,6 +88,9 @@ type hostDTO struct {
 	Pattern            bool      `json:"pattern"`
 	Source             sourceDTO `json:"source"`
 	Linked             []linkDTO `json:"linked"`
+	PasswordAuth       bool      `json:"password_auth"`
+	PasswordSaved      bool      `json:"password_saved"`
+	SSHCommand         []string  `json:"ssh_command"`
 }
 
 func str(s string) *string {
@@ -113,13 +117,16 @@ func newProjectDTO(p *store.Project, prefs *store.LocalPrefs) projectDTO {
 	}
 }
 
-func newDomainDTO(p *store.Project, hosts []sshconfig.HostEntry, d *store.Domain) domainDTO {
+func newDomainDTO(s *store.Store, p *store.Project, hosts []sshconfig.HostEntry, d *store.Domain) domainDTO {
+	// The flags belong to the machine: the domain's own, its siblings' and
+	// its ssh host's (hostauth.json).
+	auth, saved := core.MachineState(s, core.EquivalentVaultKeys(hosts, d))
 	out := domainDTO{
 		ID: domainID(p.Name, d.Host), Project: p.Name, Host: d.Host,
 		IP: str(d.IP), LastChecked: timePtr(d.LastChecked), Comment: str(d.Comment),
-		PasswordAuth: d.SSHPasswordAuth, PasswordSaved: d.SSHPasswordSaved,
+		PasswordAuth: auth, PasswordSaved: saved,
 		UpdatedAt:  timePtr(d.UpdatedAt),
-		SSHCommand: core.SSHCommand(p, hosts, d),
+		SSHCommand: core.SSHCommandAuth(p, hosts, d, auth),
 	}
 	if d.IP != "" {
 		if info, ok := whois.Get(d.IP); ok {
@@ -156,6 +163,10 @@ func newHostDTO(s *store.Store, hosts []sshconfig.HostEntry, h sshconfig.HostEnt
 		Managed: h.Managed, Canonical: str(h.Canonical), Pattern: isPattern(h.Alias),
 		Source: sourceDTO{File: path, Line: h.Line},
 		Linked: []linkDTO{},
+	}
+	if !out.Pattern {
+		out.PasswordAuth, out.PasswordSaved = core.MachineState(s, core.HostKeys(h))
+		out.SSHCommand = sshlaunch.Command(h.Alias, "", "", out.PasswordAuth).Args
 	}
 	if h.IdentityFile != "" && !strings.Contains(h.IdentityFile, "%") {
 		_, err := os.Stat(expandHome(h.IdentityFile))

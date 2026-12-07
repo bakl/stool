@@ -86,9 +86,9 @@ func Global() (Repo, error) {
 		return Repo{}, err
 	}
 	// Backups are local archives; project-sync holds nested per-project
-	// repos; local.json is machine-local preferences — none of them belong
+	// repos; local.json and hostauth.json are machine-local state — none of them belong
 	// in the global history.
-	return Repo{Dir: dir, ignore: []string{"backups/", "project-sync/", "local.json", ".locks/", ".*.stool-*"}}, nil
+	return Repo{Dir: dir, ignore: []string{"backups/", "project-sync/", "local.json", "hostauth.json", ".locks/", ".*.stool-*"}}, nil
 }
 
 // git runs one git command inside the repo with the user's normal

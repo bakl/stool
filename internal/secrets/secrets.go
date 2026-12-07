@@ -6,8 +6,11 @@
 package secrets
 
 import (
+	"github.com/bakl/stool/internal/atomicfile"
 	"github.com/bakl/stool/internal/cfgdir"
+	"github.com/bakl/stool/internal/lockfile"
 
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -23,6 +26,9 @@ import (
 )
 
 var ErrWrongPassphrase = errors.New("wrong master password")
+
+// ErrExists is returned by Create when a vault file is already there.
+var ErrExists = errors.New("password vault already exists")
 
 const (
 	scryptN   = 1 << 15
@@ -104,6 +110,17 @@ func Reset() (string, error) {
 // Create initializes a brand-new, empty vault encrypted with passphrase and
 // writes it to disk. Use only when Exists() reported false.
 func (s *Store) Create(passphrase string) error {
+	release, err := lockfile.Acquire("vault", lockTimeout)
+	if err != nil {
+		return err
+	}
+	defer release()
+	// Another process may have created it since the caller checked.
+	if exists, err := Exists(); err != nil {
+		return err
+	} else if exists {
+		return ErrExists
+	}
 	salt := make([]byte, saltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return err
@@ -174,19 +191,71 @@ func (s *Store) Get(host string) (string, bool) {
 }
 
 func (s *Store) Set(host, password string) error {
-	if !s.unlocked {
-		return errors.New("vault is locked")
-	}
-	s.data[host] = password
-	return s.save()
+	return s.update(func() { s.data[host] = password })
 }
 
 func (s *Store) Delete(host string) error {
+	return s.update(func() { delete(s.data, host) })
+}
+
+// lockTimeout bounds the wait for another stool process's vault write.
+const lockTimeout = 5 * time.Second
+
+// update applies one change on top of the vault as it is on disk NOW, under
+// the vault lock: another process (the TUI, a CLI call) may have written
+// since this handle was unlocked, and rewriting the whole file from this
+// handle's memory would silently drop those entries.
+func (s *Store) update(change func()) error {
 	if !s.unlocked {
 		return errors.New("vault is locked")
 	}
-	delete(s.data, host)
+	release, err := lockfile.Acquire("vault", lockTimeout)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := s.reload(); err != nil {
+		return err
+	}
+	change()
 	return s.save()
+}
+
+// reload refreshes the decrypted contents from disk when the file still
+// belongs to this handle's key (same salt). A vault reset or recreated
+// elsewhere (other salt) is not ours to merge: this handle overwrites it.
+func (s *Store) reload() error {
+	path, err := Path()
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var f fileFormat
+	if json.Unmarshal(raw, &f) != nil {
+		return nil
+	}
+	salt, err1 := base64.StdEncoding.DecodeString(f.Salt)
+	nonce, err2 := base64.StdEncoding.DecodeString(f.Nonce)
+	ciphertext, err3 := base64.StdEncoding.DecodeString(f.Ciphertext)
+	if err1 != nil || err2 != nil || err3 != nil || !bytes.Equal(salt, s.salt) {
+		return nil
+	}
+	plaintext, err := decrypt(s.key, nonce, ciphertext)
+	if err != nil {
+		return nil
+	}
+	var data map[string]string
+	if json.Unmarshal(plaintext, &data) != nil || data == nil {
+		return nil
+	}
+	s.data = data
+	return nil
 }
 
 func (s *Store) save() error {
@@ -215,10 +284,7 @@ func (s *Store) save() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, raw, 0o600)
+	return atomicfile.WriteFile(path, raw, 0o600, 0o755)
 }
 
 func encrypt(key, nonce, plaintext []byte) ([]byte, error) {

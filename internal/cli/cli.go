@@ -65,6 +65,9 @@ type command struct {
 	maxPos int
 	run    func(a *args) (any, error)
 	text   func(data any) string
+	// interactive commands own the terminal (no JSON output); they return
+	// the process exit code themselves.
+	interactive func(a *args, stderr io.Writer) int
 }
 
 var commands []*command
@@ -85,6 +88,12 @@ func init() {
 		{name: "host upsert", usage: "--alias A [--hostname H] [--user U] [--port N] [--identity F] [--comment C] [--rename-from OLD] [--link-domain P/host] [--dry-run]",
 			values: []string{"alias", "hostname", "user", "port", "identity", "comment", "rename-from", "link-domain"}, bools: []string{"dry-run"}, run: cmdHostUpsert, text: textHostWrite},
 		{name: "host rm", usage: "<alias> [--dry-run]", bools: []string{"dry-run"}, minPos: 1, maxPos: 1, run: cmdHostRm, text: textHostWrite},
+		{name: "host auth", usage: "<alias> (password|key)", minPos: 2, maxPos: 2, run: cmdHostAuth, text: textHostAuth},
+		{name: "vault status", run: cmdVaultStatus, text: textVaultStatus},
+		{name: "vault set", usage: "(--host A | --domain P/host)  < {\"master\":…,\"password\":…}", values: []string{"host", "domain"}, run: cmdVaultSet, text: textOK},
+		{name: "vault get", usage: "(--host A | --domain P/host)  < {\"master\":…}", values: []string{"host", "domain"}, run: cmdVaultGet, text: textVaultGet},
+		{name: "vault clear", usage: "(--host A | --domain P/host)  < {\"master\":…}", values: []string{"host", "domain"}, run: cmdVaultClear, text: textOK},
+		{name: "ssh", usage: "(<alias> | --domain P/host)   interactive, no --json", values: []string{"domain"}, maxPos: 1, interactive: runSSH},
 		{name: "sync", usage: "[--project P] [--timeout 60s]", values: []string{"project", "timeout"}, run: cmdSync, text: textSync},
 		{name: "sync status", run: cmdSyncStatus, text: textSyncStatus},
 		{name: "help", maxPos: -1, run: cmdHelp, text: func(any) string { return Usage() }},
@@ -117,6 +126,12 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 	}
 
 	cmd, a, err := parse(argv)
+	if err == nil && cmd.interactive != nil {
+		if !jsonOut {
+			return cmd.interactive(a, stderr)
+		}
+		err = errf("needs_tty", "stool %s is interactive: run it in a terminal, without --json", cmd.name)
+	}
 	var data any
 	if err == nil {
 		data, err = cmd.run(a)

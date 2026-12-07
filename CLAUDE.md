@@ -64,6 +64,10 @@ data.json/project.json — только `omitempty`; старые версии �
 Ключевой инвариант паролей: флаги `SSHPasswordAuth`/`SSHPasswordSaved` принадлежат **машине**
 (VaultKey), не домену. При смене цели домена — `resyncDomainAuthState(d, oldKey)`;
 эквивалентность ключей `host:alias` ↔ `ip:адрес` — `equivalentVaultKeys`.
+Состояние машины = OR флагов доменов и `hostauth.json` (машинно-локальный, не синкается,
+для ssh-хостов без доменов) — операции в `internal/core/auth.go` (`MachineState`,
+`SetMachineAuth/Saved`), пишут в оба места. Запись в волт — read-modify-write под локом
+(`secrets.Store.update`), чтобы TUI и CLI не затирали записи друг друга.
 
 ## Git-синк (коротко)
 

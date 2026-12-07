@@ -79,6 +79,12 @@ func LocalSSHAlias(p *store.Project, hosts []sshconfig.HostEntry, alias string) 
 // root). Forced password auth adds the flags that make ssh ask for one.
 // Nil when there is neither a link nor an IP.
 func SSHCommand(p *store.Project, hosts []sshconfig.HostEntry, d *store.Domain) []string {
+	return SSHCommandAuth(p, hosts, d, d.SSHPasswordAuth)
+}
+
+// SSHCommandAuth is SSHCommand with the password-auth decision given (the
+// machine's state rather than the domain's own flag).
+func SSHCommandAuth(p *store.Project, hosts []sshconfig.HostEntry, d *store.Domain, passwordAuth bool) []string {
 	host := LocalSSHAlias(p, hosts, d.EffectiveSSHHost())
 	if host == "" && d.IP == "" {
 		return nil
@@ -87,7 +93,7 @@ func SSHCommand(p *store.Project, hosts []sshconfig.HostEntry, d *store.Domain) 
 	if user == "" {
 		user = "root"
 	}
-	return sshlaunch.Command(host, user, d.IP, d.SSHPasswordAuth).Args
+	return sshlaunch.Command(host, user, d.IP, passwordAuth).Args
 }
 
 // NormalizeSSHLink collapses a manual override that equals what
@@ -136,15 +142,16 @@ func EquivalentVaultKeys(hosts []sshconfig.HostEntry, d *store.Domain) []string 
 // IP the password was saved under). Anything else clears — a password saved
 // for one machine must never show as "saved" for an unrelated one.
 func ResyncDomainAuthState(s *store.Store, hosts []sshconfig.HostEntry, d *store.Domain, oldKey string) {
-	keys := map[string]bool{}
-	for _, k := range EquivalentVaultKeys(hosts, d) {
-		keys[k] = true
-	}
+	keyList := EquivalentVaultKeys(hosts, d)
+	keys := keySet(keyList)
 
-	auth, saved := false, false
+	// The new target's machine-local state (an ssh host set up for password
+	// auth before any domain linked to it).
+	auth, saved := store.LoadHostAuth().State(keyList)
 	// Own state carries over only if the old target is the same machine.
 	if keys[oldKey] {
-		auth, saved = d.SSHPasswordAuth, d.SSHPasswordSaved
+		auth = auth || d.SSHPasswordAuth
+		saved = saved || d.SSHPasswordSaved
 	}
 	for pi := range s.Projects {
 		for di := range s.Projects[pi].Domains {
