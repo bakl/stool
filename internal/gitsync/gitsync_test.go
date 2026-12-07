@@ -171,3 +171,35 @@ func TestStatusDetailsWithoutRemote(t *testing.T) {
 		t.Fatalf("slug: %q", Slug("My Project!"))
 	}
 }
+
+// A repo created by an older stool has an older .gitignore: entries added
+// since (hostauth.json) must still keep machine-local files out of the
+// history on the next sync.
+func TestSyncUpgradesAnOldGitignore(t *testing.T) {
+	if !Available() {
+		t.Skip("git not installed")
+	}
+	newHome(t, `{"projects":[]}`)
+	if _, err := Sync(); err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, ".config", "stool")
+	old := "backups/\nproject-sync/\nlocal.json\n.locks/\n.*.stool-*\n"
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hostauth.json"), []byte(`{"host:x":{"passwordAuth":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("git", "-C", dir, "ls-files", "hostauth.json").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(out)) != "" {
+		t.Fatal("hostauth.json (machine-local) was committed to the sync repo")
+	}
+}

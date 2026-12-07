@@ -260,7 +260,7 @@ func (m Model) launchTool(t tools.Tool) (tea.Model, tea.Cmd) {
 			if pw, ok := m.vaultPassword(d); ok {
 				m.prevScreen = screenRunToolPicker
 				m.screen = screenDomains
-				autoCmd := &sshauto.Cmd{Args: runner.RemoteArgs(units[0]), Password: pw}
+				autoCmd := &sshauto.Cmd{Args: runner.RemoteArgs(units[0]), Password: pw, HoldOnFailure: true}
 				return m, tea.Exec(autoCmd, func(e error) tea.Msg {
 					return sshSessionDoneMsg{err: e}
 				})

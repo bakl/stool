@@ -436,18 +436,13 @@ func runSSH(a *args, stderr io.Writer) int {
 		return string(b), err
 	}
 	run := func(args []string, password string) int {
-		var err error
-		if password != "" {
-			c := &sshauto.Cmd{Args: args, Password: password}
-			c.SetStdin(os.Stdin)
-			c.SetStdout(os.Stdout)
-			c.SetStderr(os.Stderr)
-			err = c.Run()
-		} else {
-			c := exec.Command("ssh", args...)
-			c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
-			err = c.Run()
-		}
+		// HoldOnFailure: a terminal window opened just for this session
+		// would otherwise close with ssh's error still in it.
+		c := &sshauto.Cmd{Args: args, Password: password, HoldOnFailure: true}
+		c.SetStdin(os.Stdin)
+		c.SetStdout(os.Stdout)
+		c.SetStderr(os.Stderr)
+		err := c.Run()
 		var exit *exec.ExitError
 		switch {
 		case err == nil:

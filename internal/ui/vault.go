@@ -336,15 +336,18 @@ func (m Model) openSSHSession(d *store.Domain) (tea.Model, tea.Cmd) {
 				m.markPasswordSaved(d.VaultKey(), true)
 				m.save()
 			}
-			autoCmd := &sshauto.Cmd{Args: sshlaunch.Args(host, user, d.IP), Password: pw}
+			autoCmd := &sshauto.Cmd{Args: sshlaunch.Args(host, user, d.IP), Password: pw, HoldOnFailure: true}
 			return m, tea.Exec(autoCmd, func(err error) tea.Msg {
 				return sshSessionDoneMsg{err: err}
 			})
 		}
 	}
 
-	cmd := sshlaunch.Command(host, user, d.IP, d.SSHPasswordAuth)
-	return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
+	// Through sshauto rather than a bare ExecProcess: when ssh fails
+	// (auth, connection) its error stays on screen until Enter instead of
+	// being wiped by the TUI redrawing.
+	plain := &sshauto.Cmd{Args: sshlaunch.Command(host, user, d.IP, d.SSHPasswordAuth).Args[1:], HoldOnFailure: true}
+	return m, tea.Exec(plain, func(err error) tea.Msg {
 		return sshSessionDoneMsg{err: err}
 	})
 }
