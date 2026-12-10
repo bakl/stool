@@ -273,6 +273,9 @@ func cmdVaultSet(a *args) (any, error) {
 		if err := core.SetMachineSaved(s, m.keys, m.primary, true); err != nil {
 			return err
 		}
+		if err := core.DropLegacyKeys(m.keys); err != nil { // deleted from the vault above
+			return err
+		}
 		return core.SetMachineAuth(s, m.keys, m.primary, true)
 	})
 	if err != nil {

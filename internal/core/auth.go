@@ -66,7 +66,16 @@ func keySet(keys []string) map[string]bool {
 // MachineState reports whether password auth is forced and a password is
 // saved for the machine named by keys.
 func MachineState(s *store.Store, keys []string) (auth, saved bool) {
-	auth, saved = store.LoadHostAuth().State(keys)
+	return MachineStateWith(s, store.LoadHostAuth(), keys)
+}
+
+// MachineStateWith is MachineState with hostauth.json already loaded (for
+// callers asking about many machines at once).
+func MachineStateWith(s *store.Store, ha store.HostAuth, keys []string) (auth, saved bool) {
+	auth, saved = ha.State(keys)
+	if s == nil {
+		return auth, saved
+	}
 	in := keySet(keys)
 	for pi := range s.Projects {
 		for _, d := range s.Projects[pi].Domains {
@@ -118,19 +127,23 @@ func SetMachineAuth(s *store.Store, keys []string, primary string, on bool) erro
 }
 
 // SetMachineSaved records whether the vault holds a password for the
-// machine. Clearing it also drops recorded legacy vault keys.
+// machine. Clearing it also drops recorded legacy vault keys (the vault
+// copies under them are gone too).
 func SetMachineSaved(s *store.Store, keys []string, primary string, saved bool) error {
 	if err := setMachineFlag(s, keys, primary, saved,
 		func(d *store.Domain) *bool { return &d.SSHPasswordSaved },
 		func(a *store.MachineAuth) *bool { return &a.PasswordSaved }); err != nil {
 		return err
 	}
-	return dropLegacyKeys(keys)
+	if saved {
+		return nil // a password may still live only under an old key
+	}
+	return DropLegacyKeys(keys)
 }
 
-// dropLegacyKeys forgets the old vault keys recorded for the machine (the
-// vault was just rewritten under its current key, or cleared).
-func dropLegacyKeys(keys []string) error {
+// DropLegacyKeys forgets the old vault keys recorded for the machine — call
+// it once the vault copies under them were deleted.
+func DropLegacyKeys(keys []string) error {
 	return store.UpdateHostAuth(func(h store.HostAuth) {
 		for _, k := range keys {
 			if a, ok := h[k]; ok && len(a.VaultKeys) > 0 {

@@ -329,6 +329,14 @@ func (m Model) updateDomains(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.openDomainCard(d)
 		}
 		return m, nil
+	case "tab":
+		// Also from the add-domain input (an empty project has nothing
+		// else to stand on); the input has no use for tab.
+		m.clearFilter()
+		m.input.Blur()
+		m.screen = screenSSHHosts
+		m.loadSSHHosts()
+		return m, nil
 	}
 
 	if onInputRow {

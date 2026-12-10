@@ -154,6 +154,7 @@ func (m Model) runVaultAction(action string) (tea.Model, tea.Cmd) {
 		}
 		m.save()
 		m.rebuildCardItems()
+		m.rebuildSSHRows()
 		m.screen = m.prevScreen
 		return m, nil
 	case "connect":
@@ -252,8 +253,13 @@ func (m Model) updateSavePassword(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.markPasswordSaved(m.secretDomain.VaultKey(), true)
+		// A saved password is for typing in: password auth goes on with it
+		// (the card only offers saving with it on already; the hosts list
+		// offers it any time).
+		m.markPasswordAuth(m.secretDomain.VaultKey(), true)
 		m.save()
 		m.rebuildCardItems()
+		m.rebuildSSHRows()
 		d := m.secretDomain
 		m.screen = m.prevScreen
 		// If we got here from the connect wizard (not the domain card's
@@ -356,11 +362,10 @@ func (m Model) openSSHSession(d *store.Domain) (tea.Model, tea.Cmd) {
 // projects) that resolves to the same vault key, since they all share one
 // saved password for that host/IP.
 func (m *Model) markPasswordSaved(key string, saved bool) {
-	if !saved {
-		// Also the machine's own state outside any domain (set through
-		// the CLI for its ssh host), so nothing reports it saved anymore.
-		_ = core.SetMachineSaved(m.store, core.KeysForVaultKey(m.sshHosts, key), key, false)
-	}
+	// Also the machine's own state outside any domain (hostauth.json): an
+	// ssh host without domains has nowhere else to keep it, and the CLI
+	// and Toolkit read it from there.
+	_ = core.SetMachineSaved(m.store, core.KeysForVaultKey(m.sshHosts, key), key, saved)
 	for pi := range m.store.Projects {
 		for di := range m.store.Projects[pi].Domains {
 			d := &m.store.Projects[pi].Domains[di]
@@ -401,11 +406,8 @@ func (m *Model) resyncDomainAuthState(d *store.Domain, oldKey string) {
 // domain sharing the same vault key — it's a property of the host, not any
 // one domain pointing at it.
 func (m *Model) markPasswordAuth(key string, forced bool) {
-	if !forced {
-		// Also the machine's own state outside any domain (set through
-		// the CLI for its ssh host), or the host would stay forced.
-		_ = core.SetMachineAuth(m.store, core.KeysForVaultKey(m.sshHosts, key), key, false)
-	}
+	// Also the machine's own state outside any domain (see markPasswordSaved).
+	_ = core.SetMachineAuth(m.store, core.KeysForVaultKey(m.sshHosts, key), key, forced)
 	for pi := range m.store.Projects {
 		for di := range m.store.Projects[pi].Domains {
 			d := &m.store.Projects[pi].Domains[di]

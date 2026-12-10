@@ -28,6 +28,8 @@ type sshHostRow struct {
 	host     *sshconfig.HostEntry
 	target   string   // ssh destination for running tools: alias, or "user@ip" for raw rows
 	domains  []string // domain hostnames (in the current project) that resolve to this target
+	// The machine's password state (core.MachineState), for host rows.
+	passwordAuth, passwordSaved bool
 }
 
 func (m *Model) loadSSHHosts() {
@@ -99,6 +101,7 @@ func (m *Model) rebuildSSHRows() {
 	}
 
 	m.sshRows = nil
+	ha := store.LoadHostAuth()
 	projName := "project"
 	if m.curProject != nil {
 		projName = m.curProject.Name
@@ -107,14 +110,14 @@ func (m *Model) rebuildSSHRows() {
 		m.sshRows = append(m.sshRows, sshHostRow{isHeader: true, header: "used by " + projName})
 		for i := range usedHosts {
 			h := &usedHosts[i]
-			m.sshRows = append(m.sshRows, sshHostRow{host: h, target: h.Alias, domains: aliasDomains[h.Alias]})
+			m.sshRows = append(m.sshRows, m.hostRow(h, aliasDomains[h.Alias], ha))
 		}
 	}
 	if len(otherHosts) > 0 {
 		m.sshRows = append(m.sshRows, sshHostRow{isHeader: true, header: "other"})
 		for i := range otherHosts {
 			h := &otherHosts[i]
-			m.sshRows = append(m.sshRows, sshHostRow{host: h, target: h.Alias, domains: aliasDomains[h.Alias]})
+			m.sshRows = append(m.sshRows, m.hostRow(h, aliasDomains[h.Alias], ha))
 		}
 	}
 	var rawHeaderDone bool
@@ -270,6 +273,30 @@ func (m Model) updateSSHHosts(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if row := m.curSSHRow(); row != nil {
 			return m.openSessionForRow(*row)
 		}
+	case "p":
+		// Password auth on/off for the host's machine (and its domains).
+		if h := m.curSSHRowHost(); h != nil && !isPatternHost(h.Alias) {
+			d := m.hostAsDomain(*h)
+			m.markPasswordAuth(d.VaultKey(), !d.SSHPasswordAuth)
+			m.save()
+			m.rebuildSSHRows()
+		}
+	case "s":
+		// Save (or replace) the host's ssh password in the vault.
+		if h := m.curSSHRowHost(); h != nil && !isPatternHost(h.Alias) {
+			m.prevScreen = screenSSHHosts
+			m.saveThenConnect = false
+			return m.ensureVaultThen("save", m.hostAsDomain(*h))
+		}
+	case "x":
+		if h := m.curSSHRowHost(); h != nil && !isPatternHost(h.Alias) {
+			if d := m.hostAsDomain(*h); d.SSHPasswordSaved {
+				m.secretDomain = d
+				m.prevScreen = screenSSHHosts
+				return m.askConfirm(fmt.Sprintf("Delete the saved password of %q?", h.Alias),
+					"clearPassword", "", screenSSHHosts)
+			}
+		}
 	case "a":
 		if row := m.curSSHRow(); row != nil && row.target != "" {
 			m.aiMode = "host"
@@ -302,8 +329,24 @@ func (m Model) openSessionForRow(row sshHostRow) (tea.Model, tea.Cmd) {
 	if row.host == nil {
 		return m, nil // raw row with no backing domain shouldn't happen
 	}
-	plain := &store.Domain{Host: row.host.Alias, SSHHostName: row.host.Alias, SSHUser: row.host.User}
-	return m.openSSHSession(plain)
+	// A host without domains: connect with ITS password state, else ssh
+	// offers every key and the server may drop it ("Too many
+	// authentication failures") before ever asking for the password.
+	return m.connectWithVault(m.hostAsDomain(*row.host))
+}
+
+// hostAsDomain is a stand-in domain for an ssh host on its own, so the
+// domain-based connect and vault flows work for it: linked to the host
+// (VaultKey = core.HostVaultKey) and carrying the machine's password state.
+// It is not part of the store.
+func (m *Model) hostAsDomain(h sshconfig.HostEntry) *store.Domain {
+	name := h.Alias
+	if h.Canonical != "" {
+		name = h.Canonical // domains store canonical names; localSSHAlias maps back
+	}
+	auth, saved := core.MachineState(m.store, core.HostKeys(h))
+	return &store.Domain{Host: h.Alias, SSHHostName: name, SSHUser: h.User,
+		SSHPasswordAuth: auth, SSHPasswordSaved: saved}
 }
 
 func (m Model) viewSSHHosts() string {
@@ -345,6 +388,14 @@ func (m Model) viewSSHHosts() string {
 		default:
 			trailer = append(trailer, dimStyle.Render("(external)"))
 		}
+		switch {
+		case row.passwordAuth && row.passwordSaved:
+			trailer = append(trailer, selectedStyle.Render("🔒 password (saved)"))
+		case row.passwordAuth:
+			trailer = append(trailer, selectedStyle.Render("🔒 password"))
+		case row.passwordSaved:
+			trailer = append(trailer, dimStyle.Render("key, password saved"))
+		}
 		if h.Comment != "" {
 			trailer = append(trailer, dimStyle.Render("💬 "+h.Comment))
 		}
@@ -373,7 +424,8 @@ func (m Model) viewSSHHosts() string {
 		cursor = cursorStyle.Render("> ")
 	}
 	b.WriteString(cursor + dimStyle.Render("+ new host") + "\n\n")
-	b.WriteString(helpBar("enter", "edit", "o", "open session", "a", "ask claude", "r", "run tool", "/", "filter", "n", "new", "c", "comment", "d", "delete", "tab", "domains", "esc", "back"))
+	b.WriteString(helpBar("enter", "edit", "o", "open session", "p", "password auth", "s", "save password", "x", "forget password",
+		"a", "ask claude", "r", "run tool", "/", "filter", "n", "new", "c", "comment", "d", "delete", "tab", "domains", "esc", "back"))
 	return b.String()
 }
 
@@ -516,3 +568,17 @@ func (m Model) viewSSHHostForm() string {
 // SSH session launch lives in vault.go (openSSHSession / connectWithVault),
 // since it needs to consult the password vault before falling back to a
 // plain interactive ssh.
+
+// hostRow is the list row of a host block, with its machine's password state.
+func (m *Model) hostRow(h *sshconfig.HostEntry, domains []string, ha store.HostAuth) sshHostRow {
+	r := sshHostRow{host: h, target: h.Alias, domains: domains}
+	if !isPatternHost(h.Alias) {
+		r.passwordAuth, r.passwordSaved = core.MachineStateWith(m.store, ha, core.HostKeys(*h))
+	}
+	return r
+}
+
+// isPatternHost: a wildcard block ("*", "*.example.com") is no machine.
+func isPatternHost(alias string) bool {
+	return strings.ContainsAny(alias, "*?!")
+}
